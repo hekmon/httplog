@@ -48,7 +48,7 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 			)
 		}
 		// If debug is on, try to log body up to a certain size
-		if r.ContentLength > 0 && logger.Handler().Enabled(r.Context(), slog.LevelDebug) {
+		if r.ContentLength > 0 && logger.Handler().Enabled(r.Context(), l.reqDumpLog) {
 			var bodyAttribute slog.Attr
 			if r.ContentLength <= l.bodyMaxRead {
 				// Read body
@@ -95,7 +95,7 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 			slog.String("response_status", http.StatusText(flusherCatcher.GetResponseCode())),
 			slog.Duration("response_time", time.Since(start)),
 		)
-		if logger.Handler().Enabled(r.Context(), slog.LevelDebug) {
+		if logger.Handler().Enabled(r.Context(), l.resDumpLog) {
 			body := flusherCatcher.GetBody()
 			if int64(len(body)) <= l.bodyMaxRead {
 				logger.DebugContext(r.Context(), "HTTP response",
