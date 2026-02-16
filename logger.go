@@ -12,35 +12,54 @@ var (
 	DefaultBodyMaxRead int64 = 10000
 	// DefaultRequestDumpLogLevel is the default log level for request dumping.
 	// Its value is copied in the New() constructor.
-	RequestDumpLogLevel = slog.LevelDebug
+	DefaultRequestDumpLogLevel = slog.LevelDebug
 	// DefaultResponseDumpLogLevel is the default log level for response dumping.
 	// Its value is copied in the New() constructor.
-	ResponseDumpLogLevel = slog.LevelDebug
+	DefaultResponseDumpLogLevel = slog.LevelDebug
 	// DefaultSanitizeHeaders is the default list of headers to sanitize in the debug log.
-	SanitizeHeaders = []string{"Authorization"}
+	DefaultSanitizeHeaders = []string{"Authorization"}
 )
 
 // Logger is a HTTP request/response logging utility.
 // It wraps a slog.Logger and provides additional functionality for logging HTTP requests and responses.
 // Instanciate with New().
 type Logger struct {
-	slogger     *slog.Logger
-	requests    atomic.Uint64
-	reqDumpLog  slog.Level
-	resDumpLog  slog.Level
-	bodyMaxRead int64
+	slogger  *slog.Logger
+	requests atomic.Uint64
+	conf     Config
+}
+
+type Config struct {
+	BodyMaxRead          int64      // if < 0, default DefaultBodyMaxRead is used
+	RequestDumpLogLevel  slog.Level // warning: log level 0 is Info, see slog.LevelInfo
+	ResponseDumpLogLevel slog.Level // warning: log level 0 is Info, see slog.LevelInfo
+	SanitizeHeaders      []string   // if nil, default DefaultSanitizeHeaders is used. If empty, no headers are sanitized.
 }
 
 // New creates a new HTTP request/response logging utility.
-func New(logger *slog.Logger) (l *Logger) {
+// conf is optional. If nil, the default values are used.
+func New(logger *slog.Logger, conf *Config) (l *Logger) {
 	if logger == nil {
 		return
 	}
+	if conf == nil {
+		conf = &Config{
+			RequestDumpLogLevel:  DefaultRequestDumpLogLevel,
+			ResponseDumpLogLevel: DefaultResponseDumpLogLevel,
+			SanitizeHeaders:      DefaultSanitizeHeaders,
+			BodyMaxRead:          DefaultBodyMaxRead,
+		}
+	} else {
+		if conf.BodyMaxRead < 0 {
+			conf.BodyMaxRead = DefaultBodyMaxRead
+		}
+		if conf.SanitizeHeaders == nil {
+			conf.SanitizeHeaders = DefaultSanitizeHeaders
+		}
+	}
 	return &Logger{
-		slogger:     logger,
-		reqDumpLog:  RequestDumpLogLevel,
-		resDumpLog:  ResponseDumpLogLevel,
-		bodyMaxRead: DefaultBodyMaxRead,
+		slogger: logger,
+		conf:    *conf,
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/hekmon/httplog/v2/catcherflusher"
@@ -44,22 +45,22 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 				slog.String("method", r.Method),
 				slog.String("URI", r.URL.RequestURI()),
 				slog.String("client", r.RemoteAddr),
-				slog.Any("headers", sanitizeHeaders(r.Header)),
+				slog.Any("headers", l.sanitizeHeaders(r.Header)),
 			)
 		}
 		// If debug is on, try to log body up to a certain size
-		if r.ContentLength > 0 && logger.Handler().Enabled(r.Context(), l.reqDumpLog) {
+		if r.ContentLength > 0 && logger.Handler().Enabled(r.Context(), l.conf.RequestDumpLogLevel) {
 			var bodyAttribute slog.Attr
-			if r.ContentLength <= l.bodyMaxRead {
+			if r.ContentLength <= l.conf.BodyMaxRead {
 				// Read body
 				var bodyBuffer bytes.Buffer
-				if _, err := io.CopyN(&bodyBuffer, r.Body, l.bodyMaxRead); err != nil && err != io.EOF {
+				if _, err := io.CopyN(&bodyBuffer, r.Body, l.conf.BodyMaxRead); err != nil && err != io.EOF {
 					slog.ErrorContext(r.Context(), "Failed to read body",
 						slog.String("host", r.Host),
 						slog.String("method", r.Method),
 						slog.String("URI", r.URL.RequestURI()),
 						slog.String("client", r.RemoteAddr),
-						slog.Any("headers", sanitizeHeaders(r.Header)),
+						slog.Any("headers", l.sanitizeHeaders(r.Header)),
 						slog.String("error", err.Error()),
 					)
 					http.Error(
@@ -77,14 +78,14 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 				// Make the body available again
 				r.Body = io.NopCloser(&bodyBuffer)
 			} else {
-				bodyAttribute = slog.String("skipped", fmt.Sprintf("body exceeds max debug size of %d", l.bodyMaxRead))
+				bodyAttribute = slog.String("skipped", fmt.Sprintf("body exceeds max debug size of %d", l.conf.BodyMaxRead))
 			}
 			logger.DebugContext(r.Context(), "HTTP request body",
 				bodyAttribute,
 			)
 		}
 		// Pass to the wrapped handler
-		flusherCatcher := catcherflusher.NewResponseWriter(w, logger.Handler().Enabled(r.Context(), slog.LevelDebug))
+		flusherCatcher := catcherflusher.NewResponseWriter(w, logger.Handler().Enabled(r.Context(), l.conf.ResponseDumpLogLevel))
 		next.ServeHTTP(
 			flusherCatcher,
 			r.WithContext(context.WithValue(r.Context(), ReqIDKey, reqID)),
@@ -95,16 +96,16 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 			slog.String("response_status", http.StatusText(flusherCatcher.GetResponseCode())),
 			slog.Duration("response_time", time.Since(start)),
 		)
-		if logger.Handler().Enabled(r.Context(), l.resDumpLog) {
+		if logger.Handler().Enabled(r.Context(), l.conf.ResponseDumpLogLevel) {
 			body := flusherCatcher.GetBody()
-			if int64(len(body)) <= l.bodyMaxRead {
+			if int64(len(body)) <= l.conf.BodyMaxRead {
 				logger.DebugContext(r.Context(), "HTTP response",
 					slog.String("response_body", string(body)),
 					slog.Int("response_size", len(body)),
 				)
 			} else {
 				logger.DebugContext(r.Context(), "HTTP response",
-					slog.String("skipped", fmt.Sprintf("body exceeds max debug size of %d", l.bodyMaxRead)),
+					slog.String("skipped", fmt.Sprintf("body exceeds max debug size of %d", l.conf.BodyMaxRead)),
 					slog.Int("response_size", len(body)),
 				)
 			}
@@ -112,10 +113,11 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 	})
 }
 
-func sanitizeHeaders(headers http.Header) http.Header {
-	var exists, sanitize bool
-	for _, header := range SanitizeHeaders {
-		if _, exists = headers[header]; exists {
+func (l *Logger) sanitizeHeaders(headers http.Header) (headersSanitized http.Header) {
+	// Fast exit if no headers to sanitize
+	var sanitize bool
+	for _, header := range l.conf.SanitizeHeaders {
+		if slices.Contains(l.conf.SanitizeHeaders, header) {
 			sanitize = true
 			break
 		}
@@ -123,16 +125,10 @@ func sanitizeHeaders(headers http.Header) http.Header {
 	if !sanitize {
 		return headers
 	}
-	headersSanitized := make(http.Header, len(headers))
+	// We got some cleaning to do
+	headersSanitized = make(http.Header, len(headers))
 	for header, values := range headers {
-		sanitize = false
-		for _, headerToSanitizeheader := range SanitizeHeaders {
-			if header == headerToSanitizeheader {
-				sanitize = true
-				break
-			}
-		}
-		if sanitize {
+		if slices.Contains(l.conf.SanitizeHeaders, header) {
 			headersSanitized[header] = make([]string, len(values))
 			for i := range values {
 				headersSanitized[header][i] = "<redacted>"
@@ -141,5 +137,5 @@ func sanitizeHeaders(headers http.Header) http.Header {
 			headersSanitized[header] = values
 		}
 	}
-	return headersSanitized
+	return
 }
