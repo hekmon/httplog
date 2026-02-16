@@ -1,6 +1,6 @@
 # HTTP Log
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/hekmon/httplog.svg)](https://pkg.go.dev/github.com/hekmon/httplog)
+[![Go Reference](https://pkg.go.dev/badge/github.com/hekmon/httplog.svg)](https://pkg.go.dev/github.com/hekmon/httplog/3)
 
 HTTP Log provides a HTTP middleware that use the provided [structured logger](https://go.dev/blog/slog) to log HTTP requests and response within a Go HTTP server.
 While many web frameworks already provide this, this lightweight package is useful for those who want to stick to a KISS codebase and the standard library as muxer/server.
@@ -12,7 +12,7 @@ The middleware will:
   - Logs basic info about the incoming request (host, method, URI, client IP & headers).
   - If logger level is set to `Debug` it will also dump and log the body up to a certain size while still making the body available thru the original request.
   - Prepare a response catcher (available as a separate package if you want to use only this part)
-    - This custom catcher also automatically flush data if the content type is a streaming type, see the [catcherflusher](https://pkg.go.dev/github.com/hekmon/httplog/catcherflusher) sub package for more informations.
+    - This custom catcher also automatically flush data if the content type is a streaming type, see the [catcherflusher](https://pkg.go.dev/github.com/hekmon/httplog/v3/catcherflusher) sub package for more informations.
   - Pass the uniq request ID within the request context
 - Call the next middleware
 - Post
