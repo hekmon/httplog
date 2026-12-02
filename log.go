@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/hekmon/httplog/v3/catcherflusher"
@@ -18,7 +19,7 @@ type ReqIDType string
 
 const (
 	// ReqIDKey is a reference key to store a unique ID for each HTTP request within the context.
-	// Use it to retreive the unique ID of a HTTP request in the wrapped handler from the request context.
+	// Use it to retrieve the unique ID of a HTTP request in the wrapped handler from the request context.
 	ReqIDKey ReqIDType = "reqid"
 	// ReqIDKeyName is a reference slog key name that you can use to be consistent on how the key should be named.
 	ReqIDKeyName string = "request_id"
@@ -35,107 +36,204 @@ func (l *Logger) Log(next http.Handler) http.Handler {
 func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		// Generate a uniq ID for this request
+		// Generate a unique ID for this request
 		reqID := l.requests.Add(1)
 		logger := l.slogger.With(slog.Uint64(ReqIDKeyName, reqID))
-		// Log the request
-		if logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
-			logger.InfoContext(r.Context(), "HTTP request received",
-				slog.String("host", r.Host),
-				slog.String("method", r.Method),
-				slog.String("URI", r.URL.RequestURI()),
-				slog.String("client", r.RemoteAddr),
-				slog.Any("headers", l.sanitizeHeaders(r.Header)),
-			)
+		// Add user supplied per-request attributes to every log line.
+		if l.conf.ExtraAttrs != nil {
+			logger = logger.With(attrsToArgs(l.conf.ExtraAttrs(r))...)
 		}
-		// If debug is on, try to log body up to a certain size
-		if r.ContentLength > 0 && logger.Handler().Enabled(r.Context(), l.conf.RequestDumpLogLevel) {
-			var bodyAttribute slog.Attr
+		// Attributes describing the request, reused by the single line mode.
+		requestAttrs := l.requestAttrs(r)
+		r = r.WithContext(context.WithValue(r.Context(), ReqIDKey, reqID))
+		// Prepare the response catcher and register the deferred end line before
+		// reading or passing the body, so every request gets an end line.
+		captureResponseBody := l.conf.BodyMaxRead > 0 && logger.Handler().Enabled(r.Context(), l.conf.ResponseDumpLogLevel)
+		flusherCatcher := catcherflusher.NewResponseWriterWithLimit(w, captureResponseBody, l.conf.BodyMaxRead)
+		completed := false
+		defer func() {
+			// A panic or runtime.Goexit leaves completed false; the end line is
+			// still emitted and marked aborted. Panics propagate unchanged.
+			l.logHandled(r.Context(), logger, start, flusherCatcher, r, !completed, requestAttrs)
+			l.logResponseBody(r.Context(), logger, flusherCatcher)
+		}()
+		// Log the request
+		if !l.conf.SingleLine && logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
+			logger.InfoContext(r.Context(), "HTTP request received", attrsToArgs(requestAttrs)...)
+		}
+		// If dump is enabled, try to log body up to a certain size. BodyMaxRead
+		// 0 disables body handling entirely.
+		if l.conf.BodyMaxRead > 0 && r.ContentLength > 0 && logger.Handler().Enabled(r.Context(), l.conf.RequestDumpLogLevel) {
 			if r.ContentLength <= l.conf.BodyMaxRead {
 				// Read body
 				var bodyBuffer bytes.Buffer
-				if _, err := io.CopyN(&bodyBuffer, r.Body, l.conf.BodyMaxRead); err != nil && err != io.EOF {
-					slog.ErrorContext(r.Context(), "Failed to read body",
+				_, readErr := io.CopyN(&bodyBuffer, r.Body, l.conf.BodyMaxRead)
+				if readErr != nil && readErr != io.EOF {
+					// Dumping the body is best effort: log the failure but let the
+					// handler decide what to do with the body/error.
+					logger.WarnContext(r.Context(), "Failed to read body",
 						slog.String("host", r.Host),
 						slog.String("method", r.Method),
 						slog.String("URI", r.URL.RequestURI()),
 						slog.String("client", r.RemoteAddr),
 						slog.Any("headers", l.sanitizeHeaders(r.Header)),
-						slog.String("error", err.Error()),
+						slog.String("error", readErr.Error()),
 					)
-					http.Error(
-						w,
-						fmt.Sprintf("%s: failed to read body: %s",
-							http.StatusText(http.StatusInternalServerError),
-							err.Error(),
-						),
-						http.StatusInternalServerError,
+				} else {
+					logger.Log(r.Context(), l.conf.RequestDumpLogLevel, "HTTP request body",
+						slog.String("body", bodyBuffer.String()),
 					)
-					return
 				}
-				// Add body content to the future log
-				bodyAttribute = slog.String("body", bodyBuffer.String())
-				// Make the body available again
-				r.Body = io.NopCloser(&bodyBuffer)
+				// Make the bytes that were read available again, followed by
+				// whatever is left in the original body. The server closes the
+				// original body, so keep its Close implementation.
+				r.Body = &multiReadCloser{
+					Reader: io.MultiReader(&bodyBuffer, r.Body),
+					closer: r.Body,
+				}
 			} else {
-				bodyAttribute = slog.String("skipped", fmt.Sprintf("body exceeds max debug size of %d", l.conf.BodyMaxRead))
-			}
-			logger.DebugContext(r.Context(), "HTTP request body",
-				bodyAttribute,
-			)
-		}
-		// Pass to the wrapped handler
-		flusherCatcher := catcherflusher.NewResponseWriter(w, logger.Handler().Enabled(r.Context(), l.conf.ResponseDumpLogLevel))
-		next.ServeHTTP(
-			flusherCatcher,
-			r.WithContext(context.WithValue(r.Context(), ReqIDKey, reqID)),
-		)
-		// Log the response
-		logger.InfoContext(r.Context(), "HTTP request handled",
-			slog.Int("response_code", flusherCatcher.GetResponseCode()),
-			slog.String("response_status", http.StatusText(flusherCatcher.GetResponseCode())),
-			slog.Duration("response_time", time.Since(start)),
-		)
-		if logger.Handler().Enabled(r.Context(), l.conf.ResponseDumpLogLevel) {
-			body := flusherCatcher.GetBody()
-			if int64(len(body)) <= l.conf.BodyMaxRead {
-				logger.DebugContext(r.Context(), "HTTP response",
-					slog.String("response_body", string(body)),
-					slog.Int("response_size", len(body)),
-				)
-			} else {
-				logger.DebugContext(r.Context(), "HTTP response",
+				logger.Log(r.Context(), l.conf.RequestDumpLogLevel, "HTTP request body",
 					slog.String("skipped", fmt.Sprintf("body exceeds max debug size of %d", l.conf.BodyMaxRead)),
-					slog.Int("response_size", len(body)),
 				)
 			}
 		}
+		next.ServeHTTP(flusherCatcher, r)
+		completed = true
 	})
 }
 
-func (l *Logger) sanitizeHeaders(headers http.Header) (headersSanitized http.Header) {
-	// Fast exit if no headers to sanitize
-	var sanitize bool
-	for _, header := range l.conf.SanitizeHeaders {
-		if slices.Contains(l.conf.SanitizeHeaders, header) {
-			sanitize = true
-			break
+type multiReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (m *multiReadCloser) Close() error {
+	if m.closer == nil {
+		return nil
+	}
+	return m.closer.Close()
+}
+
+func (l *Logger) requestAttrs(r *http.Request) []slog.Attr {
+	return []slog.Attr{
+		slog.String("host", r.Host),
+		slog.String("method", r.Method),
+		slog.String("URI", r.URL.RequestURI()),
+		slog.String("client", r.RemoteAddr),
+		slog.Any("headers", l.sanitizeHeaders(r.Header)),
+	}
+}
+
+func (l *Logger) logHandled(ctx context.Context, logger *slog.Logger, start time.Time, rw *catcherflusher.ResponseWriter, r *http.Request, aborted bool, requestAttrs []slog.Attr) {
+	code := rw.GetResponseCode()
+	hijacked := rw.IsHijacked()
+	attrs := make([]slog.Attr, 0, len(requestAttrs)+8)
+	if l.conf.SingleLine {
+		attrs = append(attrs, requestAttrs...)
+	}
+	if hijacked {
+		// A protocol upgrade (e.g. WebSocket) hijacks the connection before the
+		// proxy writes the 101 status line directly to it. If no code was seen,
+		// infer it from the request. This is a best-effort guess: a hijacked
+		// request carrying an Upgrade header is reported as 101 even if the
+		// handler wrote a different response itself.
+		if code == 0 && isUpgradeRequest(r) {
+			code = http.StatusSwitchingProtocols
 		}
+		if code != 0 {
+			attrs = append(attrs,
+				slog.Int("response_code", code),
+				slog.String("response_status", http.StatusText(code)),
+			)
+		}
+		attrs = append(attrs, slog.Bool("hijacked", true))
+	} else {
+		if code == 0 && !aborted {
+			// net/http sends a 200 when the handler finishes without writing.
+			code = http.StatusOK
+		}
+		attrs = append(attrs,
+			slog.Int("response_code", code),
+			slog.String("response_status", http.StatusText(code)),
+		)
 	}
-	if !sanitize {
-		return headers
+	if aborted {
+		attrs = append(attrs, slog.Bool("aborted", true))
 	}
-	// We got some cleaning to do
-	headersSanitized = make(http.Header, len(headers))
-	for header, values := range headers {
-		if slices.Contains(l.conf.SanitizeHeaders, header) {
-			headersSanitized[header] = make([]string, len(values))
-			for i := range values {
-				headersSanitized[header][i] = "<redacted>"
+	if l.conf.ResponseSize {
+		attrs = append(attrs, slog.Int64("response_size", rw.GetResponseSize()))
+	}
+	attrs = append(attrs, slog.Duration("response_time", time.Since(start)))
+	level := slog.LevelInfo
+	if l.conf.StatusLevel != nil {
+		level = l.conf.StatusLevel(code)
+	}
+	logger.Log(ctx, level, "HTTP request handled", attrsToArgs(attrs)...)
+}
+
+func (l *Logger) logResponseBody(ctx context.Context, logger *slog.Logger, rw *catcherflusher.ResponseWriter) {
+	if l.conf.BodyMaxRead <= 0 || rw.IsHijacked() {
+		// Body handling is disabled, or the response no longer belongs to the
+		// HTTP server.
+		return
+	}
+	if !logger.Handler().Enabled(ctx, l.conf.ResponseDumpLogLevel) {
+		return
+	}
+	body := rw.GetBody()
+	if rw.GetBodyTruncated() {
+		logger.Log(ctx, l.conf.ResponseDumpLogLevel, "HTTP response",
+			slog.String("skipped", fmt.Sprintf("body exceeds max debug size of %d", l.conf.BodyMaxRead)),
+			slog.Int64("response_size", rw.GetResponseSize()),
+		)
+		return
+	}
+	logger.Log(ctx, l.conf.ResponseDumpLogLevel, "HTTP response",
+		slog.String("response_body", string(body)),
+		slog.Int64("response_size", rw.GetResponseSize()),
+	)
+}
+
+func isUpgradeRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.Header.Get("Upgrade") != "" {
+		return true
+	}
+	for _, connection := range r.Header.Values("Connection") {
+		for _, token := range strings.Split(connection, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "upgrade") {
+				return true
 			}
-		} else {
-			headersSanitized[header] = values
 		}
 	}
-	return
+	return false
+}
+
+func attrsToArgs(attrs []slog.Attr) []any {
+	args := make([]any, len(attrs))
+	for i, attr := range attrs {
+		args[i] = attr
+	}
+	return args
+}
+
+func (l *Logger) sanitizeHeaders(headers http.Header) http.Header {
+	// Always snapshot the headers. Callers may keep the returned map in a slog
+	// attribute that is formatted later (SingleLine mode or an asynchronous
+	// handler), and the request header map can still be mutated by the wrapped
+	// handler.
+	sanitized := headers.Clone()
+	if len(l.conf.SanitizeHeaders) == 0 {
+		return sanitized
+	}
+	for header, values := range sanitized {
+		if slices.Contains(l.conf.SanitizeHeaders, http.CanonicalHeaderKey(header)) {
+			for i := range values {
+				values[i] = "<redacted>"
+			}
+		}
+	}
+	return sanitized
 }

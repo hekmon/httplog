@@ -1,7 +1,10 @@
 package catcherflusher
 
 import (
+	"bufio"
 	"bytes"
+	"io"
+	"net"
 	"net/http"
 	"strings"
 )
@@ -16,16 +19,25 @@ var StreamingContentTypes = []string{
 
 // NewResponseWriter returns a new ResponseWriter that wraps the provided
 // http.ResponseWriter. It will capture the HTTP response code and also capture
-// all writes if captureBody is set to true.
-func NewResponseWriter(w http.ResponseWriter, captureBody bool) (rw *ResponseWriter) {
+// all writes if captureBody is set to true. The captured body is not limited.
+func NewResponseWriter(w http.ResponseWriter, captureBody bool) *ResponseWriter {
+	return newResponseWriter(w, captureBody, -1)
+}
+
+// NewResponseWriterWithLimit is like NewResponseWriter but caps the captured
+// response body at bodyMaxRead bytes. A negative bodyMaxRead means no limit.
+// Note that bodyMaxRead only applies when captureBody is true.
+func NewResponseWriterWithLimit(w http.ResponseWriter, captureBody bool, bodyMaxRead int64) *ResponseWriter {
+	return newResponseWriter(w, captureBody, bodyMaxRead)
+}
+
+func newResponseWriter(w http.ResponseWriter, captureBody bool, bodyMaxRead int64) (rw *ResponseWriter) {
 	if w == nil {
 		return
 	}
 	rw = &ResponseWriter{
-		wrapped: w,
-	}
-	if f, ok := w.(http.Flusher); ok {
-		rw.flusher = f
+		wrapped:     w,
+		bodyMaxRead: bodyMaxRead,
 	}
 	if captureBody {
 		rw.body = new(bytes.Buffer)
@@ -36,17 +48,34 @@ func NewResponseWriter(w http.ResponseWriter, captureBody bool) (rw *ResponseWri
 // ResponseWriter is a wrapper around http.ResponseWriter that captures the
 // response code and body. It also provides auto-flushing of the underlying
 // writer if the content type is in the StreamingContentTypes list.
+//
+// It advertises http.Flusher, http.Hijacker and io.ReaderFrom unconditionally.
+// If the underlying writer does not support flushing or hijacking, FlushError
+// and Hijack return an error wrapping http.ErrNotSupported; ReadFrom falls back
+// to Write. Code that type-asserts optional interfaces therefore sees them as
+// implemented even when the underlying writer, e.g. HTTP/2, does not support
+// them.
 type ResponseWriter struct {
-	wrapped http.ResponseWriter
-	flusher http.Flusher
-	code    int
-	body    *bytes.Buffer
+	wrapped       http.ResponseWriter
+	code          int
+	body          *bytes.Buffer
+	bodyMaxRead   int64
+	bodyTruncated bool
+	size          int64
+	autoFlush     bool
+	hijacked      bool
 }
 
 // GetResponseCode returns the HTTP response code that was written to the
 // underlying http.ResponseWriter.
 func (rw *ResponseWriter) GetResponseCode() int {
 	return rw.code
+}
+
+// GetResponseSize returns the number of bytes written to the underlying
+// http.ResponseWriter.
+func (rw *ResponseWriter) GetResponseSize() int64 {
+	return rw.size
 }
 
 // GetBody returns the body that was written to the underlying
@@ -57,6 +86,17 @@ func (rw *ResponseWriter) GetBody() []byte {
 		return nil
 	}
 	return rw.body.Bytes()
+}
+
+// GetBodyTruncated returns true if the captured body was truncated because it
+// exceeded the configured maximum number of bytes to read.
+func (rw *ResponseWriter) GetBodyTruncated() bool {
+	return rw.bodyTruncated
+}
+
+// IsHijacked returns true if the underlying connection has been hijacked.
+func (rw *ResponseWriter) IsHijacked() bool {
+	return rw.hijacked
 }
 
 /*
@@ -114,13 +154,54 @@ func (rw *ResponseWriter) Write(data []byte) (int, error) {
 		// but we won't know about it: let's do it ourself.
 		rw.WriteHeader(http.StatusOK)
 	}
-	if rw.body != nil {
+	rw.captureBody(data)
+	n, err := rw.wrapped.Write(data)
+	rw.size += int64(n)
+	if rw.autoFlush {
+		_ = rw.FlushError()
+	}
+	return n, err
+}
+
+// ReadFrom implements io.ReaderFrom. When body capture and auto-flushing are
+// disabled it delegates to the underlying io.ReaderFrom (which may use sendfile
+// for *os.File sources). Otherwise it goes through Write so that capture,
+// response size accounting and streaming flushes stay consistent.
+func (rw *ResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+	if rw.code == 0 {
+		rw.WriteHeader(http.StatusOK)
+	}
+	if rw.body == nil && !rw.autoFlush {
+		if readerFrom, ok := rw.wrapped.(io.ReaderFrom); ok {
+			n, err := readerFrom.ReadFrom(src)
+			rw.size += n
+			return n, err
+		}
+	}
+	// Hide the ReadFrom method from io.Copy to avoid infinite recursion and to
+	// make sure every chunk goes through Write.
+	return io.Copy(struct{ io.Writer }{rw}, src)
+}
+
+func (rw *ResponseWriter) captureBody(data []byte) {
+	if rw.body == nil || len(data) == 0 {
+		return
+	}
+	if rw.bodyMaxRead < 0 {
 		rw.body.Write(data)
+		return
 	}
-	if rw.flusher != nil {
-		defer rw.flusher.Flush()
+	remaining := rw.bodyMaxRead - int64(rw.body.Len())
+	if remaining <= 0 {
+		rw.bodyTruncated = true
+		return
 	}
-	return rw.wrapped.Write(data)
+	if int64(len(data)) > remaining {
+		rw.body.Write(data[:remaining])
+		rw.bodyTruncated = true
+		return
+	}
+	rw.body.Write(data)
 }
 
 // WriteHeader sends an HTTP response header with the provided
@@ -146,42 +227,84 @@ func (rw *ResponseWriter) Write(data []byte) (int, error) {
 // content type is one of StreamingContentTypes header and
 // any subsequent Write will be flushed to the client and not buffered.
 func (rw *ResponseWriter) WriteHeader(statusCode int) {
-	// Forward and save the status code
-	rw.wrapped.WriteHeader(statusCode)
-	rw.code = statusCode
-	// Detect content types that are streaming and require flushing
-	if rw.flusher == nil {
-		// underlying response writer does not support flushing, abort
+	if rw.code != 0 {
+		// The response is already finalized. Only the first status code counts,
+		// so ignore later calls (including after a hijack).
 		return
 	}
-	var shouldFlush bool
+	// Forward and save the status code
+	rw.wrapped.WriteHeader(statusCode)
+	// Informational responses (except 101 Switching Protocols) do not finalize
+	// the response. Keep waiting for the final status code so that the logged
+	// code and streaming detection use the real response headers.
+	if statusCode >= 100 && statusCode <= 199 && statusCode != http.StatusSwitchingProtocols {
+		return
+	}
+	rw.code = statusCode
+	// Detect content types that are streaming and require flushing. Note that
+	// flushing is attempted through http.ResponseController, so writers that
+	// only expose Unwrap are supported as well.
+	rw.autoFlush = rw.isStreamingContentType()
+	if rw.autoFlush {
+		_ = rw.FlushError()
+	}
+}
+
+func (rw *ResponseWriter) isStreamingContentType() bool {
 	responseContentType := rw.Header().Get("Content-Type")
 	for _, ct := range StreamingContentTypes {
 		if strings.HasPrefix(responseContentType, ct) {
-			shouldFlush = true
-			break
+			return true
 		}
 	}
-	if shouldFlush {
-		defer rw.flusher.Flush()
-	} else {
-		// nullify flusher to prevent futur flushes
-		rw.flusher = nil
-	}
+	return false
 }
 
 /*
 	Implements http.Flusher
 */
 
-// Flush sends any buffered data to the client if the underlying response
-// writer supports flushing. If not supported, this method does nothing.
+// Flush sends any buffered data to the client. It implements http.Flusher, so
+// its error cannot be returned; use FlushError to detect an unsupported writer.
 //
 // Note that flush is automatically called by Write and WriteHeader methods
-// if the underlying response writer supports it (i.e., http.ResponseWriter)
-// and the content type of response is one of StreamingContentTypes.
+// if the content type of the response is one of StreamingContentTypes.
 func (rw *ResponseWriter) Flush() {
-	if rw.flusher != nil {
-		rw.flusher.Flush()
+	_ = rw.FlushError()
+}
+
+// FlushError sends any buffered data to the client and reports whether the
+// underlying writer supports flushing. It follows the Unwrap chain via
+// http.ResponseController, returning an error wrapping http.ErrNotSupported when
+// no writer in the chain supports flushing.
+func (rw *ResponseWriter) FlushError() error {
+	return http.NewResponseController(rw.wrapped).Flush()
+}
+
+/*
+	Implements http.Hijacker
+*/
+
+// Hijack lets the caller take over the connection. It delegates through
+// http.ResponseController, so writers that only expose Unwrap are supported,
+// and records that the connection was hijacked. It returns an error wrapping
+// http.ErrNotSupported if no writer in the chain is an http.Hijacker.
+func (rw *ResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(rw.wrapped).Hijack()
+	if err == nil {
+		rw.hijacked = true
 	}
+	return conn, brw, err
+}
+
+/*
+	Implements interface{ Unwrap() http.ResponseWriter }, used by
+	http.ResponseController.
+*/
+
+// Unwrap returns the underlying http.ResponseWriter, allowing
+// http.ResponseController to reach optional interfaces (Flush, Hijack,
+// SetReadDeadline, SetWriteDeadline, EnableFullDuplex, ...) implemented by it.
+func (rw *ResponseWriter) Unwrap() http.ResponseWriter {
+	return rw.wrapped
 }

@@ -3,6 +3,8 @@ package httplog
 import (
 	"context"
 	"log/slog"
+	"net/http"
+	"slices"
 	"sync/atomic"
 )
 
@@ -22,7 +24,10 @@ var (
 
 // Logger is a HTTP request/response logging utility.
 // It wraps a slog.Logger and provides additional functionality for logging HTTP requests and responses.
-// Instanciate with New().
+// Instantiate with New().
+//
+// Request bodies with an unknown Content-Length (for example chunked bodies or
+// many HTTP/2 requests) are not dumped.
 type Logger struct {
 	slogger  *slog.Logger
 	requests atomic.Uint64
@@ -33,43 +38,86 @@ type Config struct {
 	BodyMaxRead          int64      // if < 0, default DefaultBodyMaxRead is used
 	RequestDumpLogLevel  slog.Level // warning: log level 0 is Info, see slog.LevelInfo
 	ResponseDumpLogLevel slog.Level // warning: log level 0 is Info, see slog.LevelInfo
-	SanitizeHeaders      []string   // if nil, default DefaultSanitizeHeaders is used. If empty, no headers are sanitized.
+	SanitizeHeaders      []string   // if nil, default DefaultSanitizeHeaders is used. If empty, no headers are sanitized. Header names are canonicalized.
+
+	// SingleLine logs a single "HTTP request handled" line per request instead of
+	// both a "HTTP request received" and a "HTTP request handled" line. The
+	// request attributes are then attached to the handled line.
+	SingleLine bool
+	// StatusLevel, if set, chooses the log level of the "HTTP request handled"
+	// line from the response status code. If nil, slog.LevelInfo is used. The
+	// status code can be 0 for an aborted request that never wrote a response,
+	// or for a hijacked request that was not recognized as an upgrade.
+	StatusLevel func(statusCode int) slog.Level
+	// ExtraAttrs, if set, adds the returned attributes to every log line emitted
+	// by the middleware for the request. It is called before the wrapped handler,
+	// so the request context does not contain the request ID yet.
+	ExtraAttrs func(*http.Request) []slog.Attr
+	// ResponseSize adds a response_size attribute (number of bytes written) to
+	// the "HTTP request handled" line.
+	ResponseSize bool
+}
+
+// DefaultConfig returns the default configuration used by New when conf is nil.
+// It can be modified and passed to New, which is the safest way to customize a
+// single option without accidentally leaving dump levels at Info.
+func DefaultConfig() Config {
+	conf := Config{
+		BodyMaxRead:          DefaultBodyMaxRead,
+		RequestDumpLogLevel:  DefaultRequestDumpLogLevel,
+		ResponseDumpLogLevel: DefaultResponseDumpLogLevel,
+		SanitizeHeaders:      slices.Clone(DefaultSanitizeHeaders),
+	}
+	for i, header := range conf.SanitizeHeaders {
+		conf.SanitizeHeaders[i] = http.CanonicalHeaderKey(header)
+	}
+	return conf
 }
 
 // New creates a new HTTP request/response logging utility.
-// conf is optional. If nil, the default values are used.
-func New(logger *slog.Logger, conf *Config) (l *Logger) {
+// conf is optional. If nil, the default values are used. If logger is nil,
+// slog.Default() is used.
+func New(logger *slog.Logger, conf *Config) *Logger {
 	if logger == nil {
-		return
+		logger = slog.Default()
 	}
-	if conf == nil {
-		conf = &Config{
-			RequestDumpLogLevel:  DefaultRequestDumpLogLevel,
-			ResponseDumpLogLevel: DefaultResponseDumpLogLevel,
-			SanitizeHeaders:      DefaultSanitizeHeaders,
-			BodyMaxRead:          DefaultBodyMaxRead,
+	resolved := DefaultConfig()
+	if conf != nil {
+		resolved = *conf
+		if resolved.BodyMaxRead < 0 {
+			resolved.BodyMaxRead = DefaultBodyMaxRead
 		}
-	} else {
-		if conf.BodyMaxRead < 0 {
-			conf.BodyMaxRead = DefaultBodyMaxRead
+		if resolved.SanitizeHeaders == nil {
+			resolved.SanitizeHeaders = slices.Clone(DefaultSanitizeHeaders)
+		} else {
+			resolved.SanitizeHeaders = slices.Clone(resolved.SanitizeHeaders)
 		}
-		if conf.SanitizeHeaders == nil {
-			conf.SanitizeHeaders = DefaultSanitizeHeaders
+		for i, header := range resolved.SanitizeHeaders {
+			resolved.SanitizeHeaders[i] = http.CanonicalHeaderKey(header)
 		}
 	}
 	return &Logger{
 		slogger: logger,
-		conf:    *conf,
+		conf:    resolved,
 	}
 }
 
-// TotalRequests returns the number of requests that went thru the logger.
+// TotalRequests returns the number of requests that went through the logger.
 // Inflight requests are also taking into account.
 func (l *Logger) TotalRequests() uint64 {
 	return l.requests.Load()
 }
 
+// GetReqIDSLogAttr returns the request ID stored in reqCtx by the log
+// middleware as a slog.Attr. If reqCtx has no request ID, it returns an empty
+// slog.Attr.
 func GetReqIDSLogAttr(reqCtx context.Context) slog.Attr {
-	// Retreive the request ID from context inserted by the log middleware and return it as a slog.Attr
-	return slog.Uint64(ReqIDKeyName, reqCtx.Value(ReqIDKey).(uint64))
+	if reqCtx == nil {
+		return slog.Attr{}
+	}
+	id, ok := reqCtx.Value(ReqIDKey).(uint64)
+	if !ok {
+		return slog.Attr{}
+	}
+	return slog.Uint64(ReqIDKeyName, id)
 }

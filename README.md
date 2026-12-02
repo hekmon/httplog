@@ -1,6 +1,6 @@
 # HTTP Log
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/hekmon/httplog.svg)](https://pkg.go.dev/github.com/hekmon/httplog/v3)
+[![Go Reference](https://pkg.go.dev/badge/github.com/hekmon/httplog/v3.svg)](https://pkg.go.dev/github.com/hekmon/httplog/v3)
 
 HTTP Log provides a HTTP middleware that use the provided [structured logger](https://go.dev/blog/slog) to log HTTP requests and response within a Go HTTP server.
 While many web frameworks already provide this, this lightweight package is useful for those who want to stick to a KISS codebase and the standard library as muxer/server.
@@ -8,21 +8,23 @@ While many web frameworks already provide this, this lightweight package is usef
 The middleware will:
 
 - Pre
-  - Generate a uniq request ID used by all log calls within the middleware
+  - Generate a unique request ID used by all log calls within the middleware
   - Logs basic info about the incoming request (host, method, URI, client IP & headers).
-  - If logger level is set to `Debug` it will also dump and log the body up to a certain size while still making the body available thru the original request.
+  - If the configured dump level is enabled (`Debug` by default) it will also dump and log the body up to a certain size while still making the body available through the original request. Bodies with an unknown `Content-Length` (chunked or many HTTP/2 requests) are not dumped. Reading the body for dumping can trigger an automatic `100 Continue` for `Expect: 100-continue` requests; set `BodyMaxRead` to 0 to disable request-body reading entirely.
   - Prepare a response catcher (available as a separate package if you want to use only this part)
-    - This custom catcher also automatically flush data if the content type is a streaming type, see the [catcherflusher](https://pkg.go.dev/github.com/hekmon/httplog/v3/catcherflusher) sub package for more informations.
-  - Pass the uniq request ID within the request context
+    - This custom catcher also automatically flushes data after each write if the content type is a streaming type, see the [catcherflusher](https://pkg.go.dev/github.com/hekmon/httplog/v3/catcherflusher) sub package for more informations.
+    - It forwards explicit `Flush` calls, exposes `Hijack`, `FlushError` and `Unwrap` (so it works in front of `httputil.ReverseProxy`, including WebSocket upgrades), and records when a connection has been hijacked.
+  - Pass the unique request ID within the request context
 - Call the next middleware
 - Post
   - Log the status code (and status) and duration of the request.
-  - If logger level is set to `Debug` it will also dump and log the response body up to a certain size.
+  - If the configured dump level is enabled (`Debug` by default) it will also dump and log the response body up to a certain size.
+  - The end line is emitted even when the handler panics (for example `httputil.ReverseProxy` panicking with `http.ErrAbortHandler`); the panic is then re-propagated and the line is marked with `aborted=true`.
 
 ## Install
 
 ```bash
-go get github.com/hekmon/httplog/v2
+go get github.com/hekmon/httplog/v3
 ```
 
 ## Example
@@ -36,7 +38,7 @@ import (
     "net/http"
     "os"
 
-    "github.com/hekmon/httplog"
+    "github.com/hekmon/httplog/v3"
 )
 
 var (
@@ -51,7 +53,7 @@ func main() {
     }))
 
     // Create the httplog middleware
-    httplogger := httplog.New(logger)
+    httplogger := httplog.New(logger, nil)
 
     // Setup mux and server
     http.HandleFunc("/", httplogger.LogFunc(ActualHandlerFunc))
@@ -77,7 +79,49 @@ func ActualHandlerFunc(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
-### Output
+## Configuration
+
+`New(logger, nil)` uses the defaults. Pass a `*httplog.Config` to customize the
+middleware. `New` copies the config; it does not modify the struct you pass.
+`New(nil, ...)` falls back to `slog.Default()`.
+
+The safest way to change one option is to start from `DefaultConfig`:
+
+```go
+conf := httplog.DefaultConfig()
+conf.SingleLine = true
+httplogger := httplog.New(logger, &conf)
+```
+
+With a hand-written non-nil `Config`, zero-valued dump levels keep their `slog`
+meaning (`0` is `slog.LevelInfo`). `BodyMaxRead` 0 disables body handling
+entirely: request bodies are not read, response bodies are not captured, and no
+body log lines are emitted.
+
+**Warning:** setting `BodyMaxRead > 0` without setting
+`RequestDumpLogLevel`/`ResponseDumpLogLevel` emits request and response bodies
+at `Info` level. Use `DefaultConfig()` or set the dump levels explicitly.
+
+| Field | Description |
+| --- | --- |
+| `BodyMaxRead` | Maximum number of bytes captured from a request or response body. Negative values use the default; 0 disables body handling entirely. |
+| `RequestDumpLogLevel` / `ResponseDumpLogLevel` | Level used to emit body dumps. Zero means `slog.LevelInfo`; use `DefaultConfig()` or set `Debug` explicitly. |
+| `SanitizeHeaders` | Header names to redact (defaults to `Authorization`). Names are canonicalized, so matching is case-insensitive. |
+| `SingleLine` | Emit one `HTTP request handled` line instead of both the received and handled lines. |
+| `StatusLevel` | Optional function choosing the handled line's level from the status code (for example, 5xx at `slog.LevelWarn`). It can receive 0 for an aborted request with no response, or a hijacked request that is not recognized as an upgrade. |
+| `ExtraAttrs` | Optional function returning extra `slog.Attr`s to attach to every line for a request. It runs before the wrapped handler, so the request ID is not in the context yet. |
+| `ResponseSize` | Add a `response_size` attribute (bytes written) to the handled line. |
+
+The middleware is also suitable in front of `httputil.ReverseProxy`, including
+WebSocket upgrades and streamed responses:
+
+```go
+proxy := httputil.NewSingleHostReverseProxy(target)
+proxy.FlushInterval = -1 // flush every write to the client
+server.Handler = httplogger.Log(proxy)
+```
+
+## Output
 
 #### Client
 
@@ -101,3 +145,8 @@ time=2024-06-04T11:14:58.761+02:00 level=DEBUG msg="this message will have the r
 time=2024-06-04T11:14:58.761+02:00 level=INFO msg="HTTP request handled" request_id=2 response_code=200 response_status=OK response_time=103.541µs
 time=2024-06-04T11:14:58.761+02:00 level=DEBUG msg="HTTP response" request_id=2 response_body="Hello request 2!\n" response_size=17
 ```
+
+With `Config.ResponseSize`, the handled line also includes `response_size`.
+Hijacked connections add `hijacked=true` (and report the status, e.g. 101 for an
+upgrade). A handler panic that passes through the middleware adds
+`aborted=true`.
