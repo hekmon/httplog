@@ -26,6 +26,7 @@ var StreamingContentTypes = []string{
 // NewResponseWriter returns a new ResponseWriter that wraps the provided
 // http.ResponseWriter. It will capture the HTTP response code and also capture
 // all writes if captureBody is set to true. The captured body is not limited.
+// It returns nil if w is nil.
 func NewResponseWriter(w http.ResponseWriter, captureBody bool) *ResponseWriter {
 	return newResponseWriter(w, captureBody, -1)
 }
@@ -34,7 +35,7 @@ func NewResponseWriter(w http.ResponseWriter, captureBody bool) *ResponseWriter 
 // response body at bodyMaxRead bytes. A negative bodyMaxRead means no limit.
 // With bodyMaxRead == 0 nothing is captured, and GetBodyTruncated returns true
 // on the first non-empty write. Note that bodyMaxRead only applies when
-// captureBody is true.
+// captureBody is true. It returns nil if w is nil.
 func NewResponseWriterWithLimit(w http.ResponseWriter, captureBody bool, bodyMaxRead int64) *ResponseWriter {
 	return newResponseWriter(w, captureBody, bodyMaxRead)
 }
@@ -80,7 +81,9 @@ type ResponseWriter struct {
 }
 
 // GetResponseCode returns the HTTP response code that was written to the
-// underlying http.ResponseWriter.
+// underlying http.ResponseWriter. It returns 0 until a final status is seen (no
+// write yet, only 1xx responses, or hijacked before a status). Only the first
+// final status is kept, and a successful FlushError records a provisional 200.
 func (rw *ResponseWriter) GetResponseCode() int {
 	return rw.code
 }
@@ -245,9 +248,9 @@ func (rw *ResponseWriter) captureBody(data []byte) {
 // on the first read from the request body if the request has
 // an "Expect: 100-continue" header.
 //
-// If original ResponseWriter was an http.Flusher and current
-// content type is one of StreamingContentTypes header and
-// any subsequent Write will be flushed to the client and not buffered.
+// If the content type is one of StreamingContentTypes, the response is flushed
+// after WriteHeader and after each Write. Flushing goes through
+// http.ResponseController, so writers that only expose Unwrap are supported too.
 func (rw *ResponseWriter) WriteHeader(statusCode int) {
 	if rw.hijacked {
 		return
