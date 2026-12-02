@@ -39,12 +39,19 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 		// Generate a unique ID for this request
 		reqID := l.requests.Add(1)
 		logger := l.slogger.With(slog.Uint64(ReqIDKeyName, reqID))
+		// Attributes describing the request, reused by the single line mode.
+		// Snapshot them before ExtraAttrs runs so a panic in that callback still
+		// produces a traceable end line. Only clone headers when a line will use
+		// them.
+		var requestAttrs []slog.Attr
+		if l.conf.SingleLine || logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
+			requestAttrs = l.requestAttrs(r)
+		}
 		// Prepare the response catcher and register the deferred end line before
 		// user callbacks, body reading or the wrapped handler, so every request
 		// gets an end line even if ExtraAttrs or the handler panics.
 		captureResponseBody := l.conf.BodyMaxRead > 0 && logger.Handler().Enabled(r.Context(), l.conf.ResponseDumpLogLevel)
 		flusherCatcher := catcherflusher.NewResponseWriterWithLimit(w, captureResponseBody, l.conf.BodyMaxRead)
-		var requestAttrs []slog.Attr
 		completed := false
 		defer func() {
 			// A panic or runtime.Goexit leaves completed false; the end line is
@@ -57,11 +64,6 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 			logger = logger.With(attrsToArgs(l.conf.ExtraAttrs(r))...)
 		}
 		r = r.WithContext(context.WithValue(r.Context(), ReqIDKey, reqID))
-		// Attributes describing the request, reused by the single line mode.
-		// Only snapshot the headers when at least one line will use them.
-		if l.conf.SingleLine || logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
-			requestAttrs = l.requestAttrs(r)
-		}
 		// Log the request
 		if !l.conf.SingleLine && len(requestAttrs) > 0 {
 			logger.InfoContext(r.Context(), "HTTP request received", attrsToArgs(requestAttrs)...)
@@ -169,23 +171,27 @@ func (l *Logger) logHandled(ctx context.Context, logger *slog.Logger, start time
 		attrs = append(attrs, slog.Int64("response_size", rw.GetResponseSize()))
 	}
 	attrs = append(attrs, slog.Duration("response_time", time.Since(start)))
-	level := statusLogLevel(l.conf.StatusLevel, code)
+	level, statusLevelPanicked := statusLogLevel(l.conf.StatusLevel, code)
+	if statusLevelPanicked {
+		attrs = append(attrs, slog.Bool("status_level_panic", true))
+	}
 	logger.Log(ctx, level, "HTTP request handled", attrsToArgs(attrs)...)
 }
 
-func statusLogLevel(fn func(int) slog.Level, code int) (level slog.Level) {
+func statusLogLevel(fn func(int) slog.Level, code int) (level slog.Level, panicked bool) {
 	level = slog.LevelInfo
 	if fn == nil {
 		return
 	}
 	defer func() {
 		// A broken StatusLevel callback must not replace a handler panic that is
-		// already unwinding.
+		// already unwinding. Record it on the end line instead.
 		if recover() != nil {
 			level = slog.LevelInfo
+			panicked = true
 		}
 	}()
-	return fn(code)
+	return fn(code), false
 }
 
 func (l *Logger) logResponseBody(ctx context.Context, logger *slog.Logger, rw *catcherflusher.ResponseWriter) {

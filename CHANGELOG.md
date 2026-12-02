@@ -14,9 +14,10 @@
   `StreamingContentTypes` now only controls the automatic flush performed after
   each `Write`. `FlushError` reports `http.ErrNotSupported` when no writer in the
   chain supports flushing. Flushing before any `WriteHeader`/`Write` records the
-  implicit `200` that net/http sends, so the logged status matches the wire and
-  the standard SSE `Content-Type` → `Flush` → `Write` pattern no longer produces
-  a superfluous `WriteHeader` warning.
+  implicit `200` that net/http sends when the flush succeeds, so the logged
+  status matches the wire and the standard SSE `Content-Type` → `Flush` → `Write`
+  pattern no longer produces a superfluous `WriteHeader` warning. A failed flush
+  does not commit or record any status.
 - Writes and `WriteHeader` calls after a successful `Hijack` are ignored:
   `Write`/`ReadFrom` return `http.ErrHijacked` and no fabricated `200` is
   recorded for the end line.
@@ -44,10 +45,11 @@
 - `New` no longer mutates the caller's `Config`; it copies it and clones the
   sanitized header list. `New(nil, ...)` falls back to `slog.Default()` instead
   of returning a nil logger.
-- The deferred end line is registered before `ExtraAttrs` runs, so a panic in a
-  user callback still produces an `aborted=true` line. A panicking
-  `StatusLevel` callback falls back to `Info` instead of replacing an existing
-  handler panic.
+- The deferred end line is registered before `ExtraAttrs` runs, and request
+  attributes are snapshotted first, so a panic in a user callback still
+  produces a traceable `aborted=true` line. A panicking `StatusLevel` callback
+  falls back to `Info`, adds `status_level_panic=true`, and does not replace an
+  existing handler panic.
 - `GetReqIDSLogAttr` no longer panics when the context has no request ID; it
   returns an empty `slog.Attr`.
 - `ReadFrom` delegates to the underlying `io.ReaderFrom` when body capture and

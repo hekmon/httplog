@@ -236,10 +236,6 @@ func (rw *ResponseWriter) captureBody(data []byte) {
 // content type is one of StreamingContentTypes header and
 // any subsequent Write will be flushed to the client and not buffered.
 func (rw *ResponseWriter) WriteHeader(statusCode int) {
-	rw.writeHeader(statusCode, true)
-}
-
-func (rw *ResponseWriter) writeHeader(statusCode int, autoFlush bool) {
 	if rw.hijacked {
 		return
 	}
@@ -264,7 +260,7 @@ func (rw *ResponseWriter) writeHeader(statusCode int, autoFlush bool) {
 	// flushing is attempted through http.ResponseController, so writers that
 	// only expose Unwrap are supported as well.
 	rw.autoFlush = rw.isStreamingContentType()
-	if autoFlush && rw.autoFlush {
+	if rw.autoFlush {
 		_ = rw.flushError()
 	}
 }
@@ -300,13 +296,14 @@ func (rw *ResponseWriter) FlushError() error {
 	if rw.hijacked {
 		return http.ErrHijacked
 	}
-	if rw.code == 0 {
-		// Flushing before any header commits an implicit 200 in net/http. Record
-		// it so the log matches what was sent and so later WriteHeader calls do
-		// not look like the effective status.
-		rw.writeHeader(http.StatusOK, false)
+	err := rw.flushError()
+	if err == nil && rw.code == 0 {
+		// A successful flush committed an implicit 200 in net/http. Mirror it
+		// after the flush so a failed flush has no response side effects.
+		rw.code = http.StatusOK
+		rw.autoFlush = rw.isStreamingContentType()
 	}
-	return rw.flushError()
+	return err
 }
 
 func (rw *ResponseWriter) flushError() error {

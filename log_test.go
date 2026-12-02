@@ -1082,3 +1082,58 @@ func TestWriteAfterHijackDoesNotRecordFakeStatus(t *testing.T) {
 		t.Fatalf("hijacked request with no known status logged response_code=%v", code)
 	}
 }
+
+func TestExtraAttrsPanicStillLogsTraceableEndLine(t *testing.T) {
+	capture := &logCapture{}
+	conf := quietConfig()
+	conf.SingleLine = true
+	conf.ExtraAttrs = func(*http.Request) []slog.Attr {
+		panic("extra attrs failed")
+	}
+	logger := newTestLogger(capture, slog.LevelInfo, conf)
+
+	handler := logger.LogFunc(func(http.ResponseWriter, *http.Request) {})
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/extra-attrs-panic", nil))
+	}()
+
+	if recovered == nil {
+		t.Fatal("ExtraAttrs panic did not propagate")
+	}
+	entry := capture.waitFor(t, "HTTP request handled", time.Second)
+	requireBool(t, entry, "aborted", true)
+	if entry["method"] != http.MethodGet || entry["URI"] != "/extra-attrs-panic" {
+		t.Fatalf("end line is missing request attributes: %v", entry)
+	}
+}
+
+func TestStatusLevelPanicDoesNotHideHandlerPanic(t *testing.T) {
+	capture := &logCapture{}
+	conf := quietConfig()
+	conf.StatusLevel = func(int) slog.Level {
+		panic("status level failed")
+	}
+	logger := newTestLogger(capture, slog.LevelInfo, conf)
+
+	handler := logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic(http.ErrAbortHandler)
+	})
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	}()
+
+	if recovered != http.ErrAbortHandler {
+		t.Fatalf("recovered %v, want http.ErrAbortHandler", recovered)
+	}
+	entry := capture.waitFor(t, "HTTP request handled", time.Second)
+	requireBool(t, entry, "aborted", true)
+	requireBool(t, entry, "status_level_panic", true)
+}

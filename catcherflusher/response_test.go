@@ -47,6 +47,9 @@ func (f *fakeWriter) Write(data []byte) (int, error) {
 }
 
 func (f *fakeWriter) Flush() {
+	if f.code == 0 {
+		f.code = http.StatusOK
+	}
 	f.flushes++
 }
 
@@ -57,6 +60,7 @@ func (f *fakeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 
 type plainWriter struct {
 	header http.Header
+	code   int
 }
 
 func (p *plainWriter) Header() http.Header {
@@ -70,7 +74,9 @@ func (p *plainWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func (p *plainWriter) WriteHeader(int) {}
+func (p *plainWriter) WriteHeader(statusCode int) {
+	p.code = statusCode
+}
 
 type unwrapOnlyWriter struct {
 	http.ResponseWriter
@@ -118,6 +124,29 @@ func TestFlushNotSupported(t *testing.T) {
 	}
 	if err := http.NewResponseController(rw).Flush(); !errors.Is(err, http.ErrNotSupported) {
 		t.Fatalf("ResponseController.Flush = %v, want http.ErrNotSupported", err)
+	}
+}
+
+func TestFlushFailureDoesNotCommitStatus(t *testing.T) {
+	wrapped := &plainWriter{}
+	rw := catcherflusher.NewResponseWriter(wrapped, false)
+
+	if err := http.NewResponseController(rw).Flush(); !errors.Is(err, http.ErrNotSupported) {
+		t.Fatalf("Flush = %v, want http.ErrNotSupported", err)
+	}
+	if code := rw.GetResponseCode(); code != 0 {
+		t.Fatalf("failed flush recorded code %d", code)
+	}
+	if wrapped.code != 0 {
+		t.Fatalf("failed flush committed underlying code %d", wrapped.code)
+	}
+
+	rw.WriteHeader(http.StatusNotFound)
+	if code := rw.GetResponseCode(); code != http.StatusNotFound {
+		t.Fatalf("recorded code = %d, want 404", code)
+	}
+	if wrapped.code != http.StatusNotFound {
+		t.Fatalf("underlying code = %d, want 404", wrapped.code)
 	}
 }
 
