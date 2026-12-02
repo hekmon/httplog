@@ -81,6 +81,10 @@
 - `response_size` counts bytes accepted by `Write`, not necessarily bytes on the
   wire. net/http discards HEAD response bodies, so a HEAD request can still
   report a body/size.
+- `catcherflusher.ResponseWriter` always satisfies `http.Hijacker`,
+  `http.Flusher` and `io.ReaderFrom`, even when the underlying writer does not.
+  Type assertions therefore succeed; `Hijack`/`FlushError` return an error
+  wrapping `http.ErrNotSupported`, and `ReadFrom` falls back to `Write`.
 
 ### Notes
 

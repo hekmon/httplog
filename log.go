@@ -46,7 +46,7 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 		// produces a traceable end line. Only clone headers when a line will use
 		// them, or when ExtraAttrs could panic.
 		var requestAttrs []slog.Attr
-		if l.conf.SingleLine || l.conf.ExtraAttrs != nil || logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
+		if l.conf.SingleLine || l.conf.ExtraAttrs != nil || l.conf.StatusLevel != nil || logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
 			requestAttrs = l.requestAttrs(r)
 		}
 		// Prepare the response catcher and register the deferred end line before
@@ -60,14 +60,14 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 			// A panic or runtime.Goexit leaves completed false; the end line is
 			// still emitted and marked aborted. Panics propagate unchanged.
 			l.logHandled(r.Context(), logger, start, flusherCatcher, r, !completed, requestLogged, requestAttrs)
-			l.logResponseBody(r.Context(), logger, flusherCatcher)
+			l.logResponseBody(r.Context(), logger, flusherCatcher, captureResponseBody)
 		}()
 		// Add user supplied per-request attributes to every log line.
 		if l.conf.ExtraAttrs != nil {
 			logger = logger.With(attrsToArgs(l.conf.ExtraAttrs(r))...)
 		}
 		// Log the request
-		if !l.conf.SingleLine && len(requestAttrs) > 0 {
+		if !l.conf.SingleLine && len(requestAttrs) > 0 && logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
 			logger.InfoContext(r.Context(), "HTTP request received", attrsToArgs(requestAttrs)...)
 			requestLogged = true
 		}
@@ -139,7 +139,7 @@ func (l *Logger) logHandled(ctx context.Context, logger *slog.Logger, start time
 	code := rw.GetResponseCode()
 	hijacked := rw.IsHijacked()
 	attrs := make([]slog.Attr, 0, len(requestAttrs)+8)
-	if l.conf.SingleLine || (aborted && !requestLogged) {
+	if l.conf.SingleLine || !requestLogged {
 		attrs = append(attrs, requestAttrs...)
 	}
 	if hijacked {
@@ -206,9 +206,10 @@ func (l *Logger) dumpEnabled(ctx context.Context, handler slog.Handler, gate slo
 		handler.Enabled(ctx, slog.LevelDebug)
 }
 
-func (l *Logger) logResponseBody(ctx context.Context, logger *slog.Logger, rw *catcherflusher.ResponseWriter) {
-	if rw.IsHijacked() {
-		// The response no longer belongs to the HTTP server.
+func (l *Logger) logResponseBody(ctx context.Context, logger *slog.Logger, rw *catcherflusher.ResponseWriter, captureBody bool) {
+	if !captureBody || rw.IsHijacked() {
+		// Capture was disabled when the request started, or the response no
+		// longer belongs to the HTTP server.
 		return
 	}
 	if !l.dumpEnabled(ctx, logger.Handler(), l.conf.ResponseDumpLogLevel) {

@@ -32,6 +32,16 @@ type failingWriteWriter struct {
 	err error
 }
 
+type statusRecordingWriter struct {
+	fakeWriter
+	codes []int
+}
+
+func (w *statusRecordingWriter) WriteHeader(statusCode int) {
+	w.codes = append(w.codes, statusCode)
+	w.fakeWriter.WriteHeader(statusCode)
+}
+
 func (w *failingWriteWriter) Write(data []byte) (int, error) {
 	return w.n, w.err
 }
@@ -235,6 +245,27 @@ func TestSecondWriteHeaderKeepsFirstCode(t *testing.T) {
 	}
 	if wrapped.code != http.StatusInternalServerError {
 		t.Fatalf("underlying code = %d, want the second call to be forwarded", wrapped.code)
+	}
+}
+
+func TestLaterInformationalWriteHeaderIsForwarded(t *testing.T) {
+	wrapped := &statusRecordingWriter{}
+	rw := catcherflusher.NewResponseWriter(wrapped, false)
+	rw.WriteHeader(http.StatusOK)
+	rw.WriteHeader(http.StatusEarlyHints)
+	rw.WriteHeader(http.StatusNotFound)
+
+	want := []int{http.StatusOK, http.StatusEarlyHints, http.StatusNotFound}
+	if len(wrapped.codes) != len(want) {
+		t.Fatalf("underlying codes = %v, want %v", wrapped.codes, want)
+	}
+	for i := range want {
+		if wrapped.codes[i] != want[i] {
+			t.Fatalf("underlying codes = %v, want %v", wrapped.codes, want)
+		}
+	}
+	if code := rw.GetResponseCode(); code != http.StatusOK {
+		t.Fatalf("logged code = %d, want 200", code)
 	}
 }
 

@@ -245,11 +245,10 @@ func (rw *ResponseWriter) WriteHeader(statusCode int) {
 		return
 	}
 	if rw.code != 0 {
-		// Keep the first final status for logging. Forward later non-informational
-		// calls so net/http can still report a superfluous WriteHeader.
-		if statusCode < 100 || statusCode > 199 {
-			rw.wrapped.WriteHeader(statusCode)
-		}
+		// Keep the first final status for logging. Forward every later call,
+		// including informational responses, so net/http and outer wrappers see
+		// the full sequence and can report misplaced calls.
+		rw.wrapped.WriteHeader(statusCode)
 		return
 	}
 	// Forward and save the status code

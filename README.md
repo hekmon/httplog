@@ -105,7 +105,10 @@ lines are emitted.
 
 Only `Authorization` is redacted by default. Cookies, `Proxy-Authorization` and
 URI query parameters are logged as-is; add header names to `SanitizeHeaders` or
-redact query strings in your handler if they can contain secrets.
+redact query strings in your handler if they can contain secrets. Request and
+response bodies are logged verbatim when body dumping is enabled; do not enable
+Debug body dumps in production when bodies may contain secrets, or set
+`BodyMaxRead` to 0.
 
 | Field | Description |
 | --- | --- |

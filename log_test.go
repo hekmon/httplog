@@ -1244,3 +1244,76 @@ func TestRestoredRequestBodyClosesOriginal(t *testing.T) {
 		t.Fatal("restored request body did not close the original body")
 	}
 }
+
+func TestStatusLevelEndLineHasRequestAttrsWhenInfoDisabled(t *testing.T) {
+	capture := &logCapture{}
+	conf := quietConfig()
+	conf.StatusLevel = func(code int) slog.Level {
+		if code >= 500 || code == 0 {
+			return slog.LevelError
+		}
+		return slog.LevelWarn
+	}
+	logger := newTestLogger(capture, slog.LevelWarn, conf)
+
+	logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/status-error", nil))
+
+	entry := capture.waitFor(t, "HTTP request handled", time.Second)
+	requireInt(t, entry, "response_code", http.StatusInternalServerError)
+	if entry["method"] != http.MethodGet || entry["URI"] != "/status-error" {
+		t.Fatalf("end line is missing request attributes: %v", entry)
+	}
+}
+
+func TestAbortEndLineHasRequestAttrsWhenInfoDisabled(t *testing.T) {
+	capture := &logCapture{}
+	conf := quietConfig()
+	conf.StatusLevel = func(code int) slog.Level {
+		if code >= 500 || code == 0 {
+			return slog.LevelError
+		}
+		return slog.LevelWarn
+	}
+	logger := newTestLogger(capture, slog.LevelWarn, conf)
+
+	handler := logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		panic(http.ErrAbortHandler)
+	})
+	var recovered any
+	func() {
+		defer func() {
+			recovered = recover()
+		}()
+		handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/abort-error", nil))
+	}()
+
+	if recovered != http.ErrAbortHandler {
+		t.Fatalf("recovered %v, want http.ErrAbortHandler", recovered)
+	}
+	entry := capture.waitFor(t, "HTTP request handled", time.Second)
+	requireBool(t, entry, "aborted", true)
+	if entry["method"] != http.MethodGet || entry["URI"] != "/abort-error" {
+		t.Fatalf("end line is missing request attributes: %v", entry)
+	}
+}
+
+func TestResponseBodyNotLoggedWhenCaptureWasDisabledAtStart(t *testing.T) {
+	capture := &logCapture{}
+	var level slog.LevelVar
+	level.Set(slog.LevelInfo)
+	conf := quietConfig()
+	logger := httplog.New(slog.New(slog.NewJSONHandler(capture, &slog.HandlerOptions{Level: &level})), conf)
+
+	handler := logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Enable Debug after capture was already disabled for this request.
+		level.Set(slog.LevelDebug)
+		io.WriteString(w, "response-body")
+	})
+	handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+
+	if entries := capture.find("HTTP response"); len(entries) != 0 {
+		t.Fatalf("response dump was emitted despite capture being disabled: %v", entries)
+	}
+}
