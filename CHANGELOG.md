@@ -72,9 +72,9 @@
   decides what to do with the body/error.
 - `New(nil, ...)` falls back to `slog.Default()` instead of returning a nil
   `*Logger`.
-- Dump levels are now gates only. A dump happens only when both the gate level
-  and `Debug` are enabled, and the record itself is emitted at `Debug`. This
-  avoids reading/capturing bodies when the dump would be dropped anyway.
+- Body dumping now also requires `slog.LevelDebug` to be enabled, in addition
+  to the configured gate level. Previously, with an Info logger and the gate at
+  Info, bodies were read and captured but the Debug record was dropped.
 - `response_size` counts bytes accepted by `Write`, not necessarily bytes on the
   wire. net/http discards HEAD response bodies, so a HEAD request can still
   report a body/size.
