@@ -42,6 +42,15 @@ func (w *statusRecordingWriter) WriteHeader(statusCode int) {
 	w.fakeWriter.WriteHeader(statusCode)
 }
 
+type clearingHeaderWriter struct {
+	fakeWriter
+}
+
+func (w *clearingHeaderWriter) WriteHeader(statusCode int) {
+	w.header = make(http.Header)
+	w.fakeWriter.WriteHeader(statusCode)
+}
+
 func (w *failingWriteWriter) Write(data []byte) (int, error) {
 	return w.n, w.err
 }
@@ -245,6 +254,16 @@ func TestSecondWriteHeaderKeepsFirstCode(t *testing.T) {
 	}
 	if wrapped.code != http.StatusInternalServerError {
 		t.Fatalf("underlying code = %d, want the second call to be forwarded", wrapped.code)
+	}
+}
+
+func TestStreamingContentTypeReadBeforeForwarding(t *testing.T) {
+	wrapped := &clearingHeaderWriter{}
+	rw := catcherflusher.NewResponseWriter(wrapped, false)
+	rw.Header().Set("Content-Type", "text/event-stream")
+	rw.WriteHeader(http.StatusOK)
+	if wrapped.flushes == 0 {
+		t.Fatal("streaming content type was lost when the wrapped writer replaced its headers")
 	}
 }
 

@@ -18,8 +18,9 @@ var (
 	// DefaultResponseDumpLogLevel is the default log level for response dumping.
 	// Its value is copied in the New() constructor.
 	DefaultResponseDumpLogLevel = slog.LevelDebug
-	// DefaultSanitizeHeaders is the default list of headers to sanitize in the debug log.
-	DefaultSanitizeHeaders = []string{"Authorization"}
+	// DefaultSanitizeHeaders is the default list of request headers to redact
+	// before logging.
+	DefaultSanitizeHeaders = []string{"Authorization", "Proxy-Authorization", "Cookie"}
 )
 
 // Logger is a HTTP request/response logging utility.
@@ -53,7 +54,9 @@ type Config struct {
 	StatusLevel func(statusCode int) slog.Level
 	// ExtraAttrs, if set, adds the returned attributes to every log line emitted
 	// by the middleware for the request. It is called before the wrapped handler;
-	// the request context contains the request ID.
+	// the request context contains the request ID. Avoid keys that collide with
+	// built-in attributes such as "request_id", "host", "method", "URI",
+	// "client", "headers", "response_code" or "response_status".
 	ExtraAttrs func(*http.Request) []slog.Attr
 	// ResponseSize adds a response_size attribute (number of bytes written) to
 	// the "HTTP request handled" line.

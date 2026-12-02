@@ -103,18 +103,18 @@ never turns dumping off. Use `BodyMaxRead` 0 to disable body handling entirely:
 request bodies are not read, response bodies are not captured, and no body log
 lines are emitted.
 
-Only `Authorization` is redacted by default. Cookies, `Proxy-Authorization` and
-URI query parameters are logged as-is; add header names to `SanitizeHeaders` or
-redact query strings in your handler if they can contain secrets. Request and
-response bodies are logged verbatim when body dumping is enabled; do not enable
-Debug body dumps in production when bodies may contain secrets, or set
-`BodyMaxRead` to 0.
+`Authorization`, `Proxy-Authorization` and `Cookie` are redacted by default.
+Other headers and URI query parameters are logged as-is; add header names to
+`SanitizeHeaders` or redact query strings in your handler if they can contain
+secrets. Request and response bodies are logged verbatim when body dumping is
+enabled; do not enable Debug body dumps in production when bodies may contain
+secrets, or set `BodyMaxRead` to 0.
 
 | Field | Description |
 | --- | --- |
 | `BodyMaxRead` | Maximum number of bytes captured from a request or response body. Negative values use the default; 0 disables body handling entirely. |
 | `RequestDumpLogLevel` / `ResponseDumpLogLevel` | Gate for body dumping. A dump requires both this gate and `slog.LevelDebug`; only values below `Debug` can block it. Use `BodyMaxRead` 0 to disable dumping. |
-| `SanitizeHeaders` | Header names to redact (defaults to `Authorization`). Names are canonicalized, so matching is case-insensitive. |
+| `SanitizeHeaders` | Header names to redact (defaults to `Authorization`, `Proxy-Authorization` and `Cookie`). Names are canonicalized, so matching is case-insensitive. |
 | `SingleLine` | Emit one `HTTP request handled` line instead of both the received and handled lines. |
 | `StatusLevel` | Optional function choosing the handled line's level from the status code (for example, 5xx at `slog.LevelWarn`). It can receive 0 for an aborted request with no response, or a hijacked request that is not recognized as an upgrade. |
 | `ExtraAttrs` | Optional function returning extra `slog.Attr`s to attach to every line for a request. It runs before the wrapped handler; the request context contains the request ID. |

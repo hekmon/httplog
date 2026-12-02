@@ -85,6 +85,8 @@
   `http.Flusher` and `io.ReaderFrom`, even when the underlying writer does not.
   Type assertions therefore succeed; `Hijack`/`FlushError` return an error
   wrapping `http.ErrNotSupported`, and `ReadFrom` falls back to `Write`.
+- `DefaultSanitizeHeaders` now also redacts `Proxy-Authorization` and `Cookie`.
+  Other headers and URI query strings are still logged as-is unless configured.
 
 ### Notes
 
@@ -92,9 +94,10 @@
   net/http's writer. An intermediate writer whose `Flush` succeeds without
   actually committing headers can make that logged status differ from the final
   wire status.
-- Only `Authorization` is redacted by default. `Cookie`, `Proxy-Authorization`
-  and URI query parameters are logged as-is unless added to `SanitizeHeaders` or
-  redacted by the application.
+- `Authorization`, `Proxy-Authorization` and `Cookie` are redacted by default.
+  Other headers and URI query parameters are logged as-is unless added to
+  `SanitizeHeaders` or redacted by the application. Request and response bodies
+  are logged verbatim when body dumping is enabled.
 - A hijacked or aborted request with no known final status omits
   `response_code`/`response_status`; `StatusLevel` receives 0 for it.
 - Later `WriteHeader` calls are forwarded so net/http can report them. The

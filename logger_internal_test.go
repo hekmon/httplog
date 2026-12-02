@@ -69,6 +69,16 @@ func TestDefaultConfigClonesHeaders(t *testing.T) {
 	}
 }
 
+func TestDefaultSanitizeHeadersRedactsSensitiveHeaders(t *testing.T) {
+	logger := New(nil, nil)
+	for _, header := range []string{"Authorization", "Proxy-Authorization", "Cookie"} {
+		headers := logger.sanitizeHeaders(http.Header{http.CanonicalHeaderKey(header): {"secret"}})
+		if got := headers.Get(header); got != "<redacted>" {
+			t.Fatalf("%s = %q, want <redacted>", header, got)
+		}
+	}
+}
+
 func TestSanitizeHeadersIsCaseInsensitive(t *testing.T) {
 	logger := New(slog.New(slog.NewTextHandler(io.Discard, nil)), &Config{
 		SanitizeHeaders: []string{"x-api-key"},
