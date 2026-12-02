@@ -39,17 +39,12 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 		// Generate a unique ID for this request
 		reqID := l.requests.Add(1)
 		logger := l.slogger.With(slog.Uint64(ReqIDKeyName, reqID))
-		// Add user supplied per-request attributes to every log line.
-		if l.conf.ExtraAttrs != nil {
-			logger = logger.With(attrsToArgs(l.conf.ExtraAttrs(r))...)
-		}
-		// Attributes describing the request, reused by the single line mode.
-		requestAttrs := l.requestAttrs(r)
-		r = r.WithContext(context.WithValue(r.Context(), ReqIDKey, reqID))
 		// Prepare the response catcher and register the deferred end line before
-		// reading or passing the body, so every request gets an end line.
+		// user callbacks, body reading or the wrapped handler, so every request
+		// gets an end line even if ExtraAttrs or the handler panics.
 		captureResponseBody := l.conf.BodyMaxRead > 0 && logger.Handler().Enabled(r.Context(), l.conf.ResponseDumpLogLevel)
 		flusherCatcher := catcherflusher.NewResponseWriterWithLimit(w, captureResponseBody, l.conf.BodyMaxRead)
+		var requestAttrs []slog.Attr
 		completed := false
 		defer func() {
 			// A panic or runtime.Goexit leaves completed false; the end line is
@@ -57,13 +52,23 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 			l.logHandled(r.Context(), logger, start, flusherCatcher, r, !completed, requestAttrs)
 			l.logResponseBody(r.Context(), logger, flusherCatcher)
 		}()
+		// Add user supplied per-request attributes to every log line.
+		if l.conf.ExtraAttrs != nil {
+			logger = logger.With(attrsToArgs(l.conf.ExtraAttrs(r))...)
+		}
+		r = r.WithContext(context.WithValue(r.Context(), ReqIDKey, reqID))
+		// Attributes describing the request, reused by the single line mode.
+		// Only snapshot the headers when at least one line will use them.
+		if l.conf.SingleLine || logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
+			requestAttrs = l.requestAttrs(r)
+		}
 		// Log the request
-		if !l.conf.SingleLine && logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
+		if !l.conf.SingleLine && len(requestAttrs) > 0 {
 			logger.InfoContext(r.Context(), "HTTP request received", attrsToArgs(requestAttrs)...)
 		}
 		// If dump is enabled, try to log body up to a certain size. BodyMaxRead
 		// 0 disables body handling entirely.
-		if l.conf.BodyMaxRead > 0 && r.ContentLength > 0 && logger.Handler().Enabled(r.Context(), l.conf.RequestDumpLogLevel) {
+		if l.conf.BodyMaxRead > 0 && r.ContentLength > 0 && r.Body != nil && logger.Handler().Enabled(r.Context(), l.conf.RequestDumpLogLevel) {
 			if r.ContentLength <= l.conf.BodyMaxRead {
 				// Read body
 				var bodyBuffer bytes.Buffer
@@ -80,7 +85,7 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 						slog.String("error", readErr.Error()),
 					)
 				} else {
-					logger.Log(r.Context(), l.conf.RequestDumpLogLevel, "HTTP request body",
+					logger.DebugContext(r.Context(), "HTTP request body",
 						slog.String("body", bodyBuffer.String()),
 					)
 				}
@@ -92,7 +97,7 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 					closer: r.Body,
 				}
 			} else {
-				logger.Log(r.Context(), l.conf.RequestDumpLogLevel, "HTTP request body",
+				logger.DebugContext(r.Context(), "HTTP request body",
 					slog.String("skipped", fmt.Sprintf("body exceeds max debug size of %d", l.conf.BodyMaxRead)),
 				)
 			}
@@ -164,11 +169,23 @@ func (l *Logger) logHandled(ctx context.Context, logger *slog.Logger, start time
 		attrs = append(attrs, slog.Int64("response_size", rw.GetResponseSize()))
 	}
 	attrs = append(attrs, slog.Duration("response_time", time.Since(start)))
-	level := slog.LevelInfo
-	if l.conf.StatusLevel != nil {
-		level = l.conf.StatusLevel(code)
-	}
+	level := statusLogLevel(l.conf.StatusLevel, code)
 	logger.Log(ctx, level, "HTTP request handled", attrsToArgs(attrs)...)
+}
+
+func statusLogLevel(fn func(int) slog.Level, code int) (level slog.Level) {
+	level = slog.LevelInfo
+	if fn == nil {
+		return
+	}
+	defer func() {
+		// A broken StatusLevel callback must not replace a handler panic that is
+		// already unwinding.
+		if recover() != nil {
+			level = slog.LevelInfo
+		}
+	}()
+	return fn(code)
 }
 
 func (l *Logger) logResponseBody(ctx context.Context, logger *slog.Logger, rw *catcherflusher.ResponseWriter) {
@@ -182,13 +199,13 @@ func (l *Logger) logResponseBody(ctx context.Context, logger *slog.Logger, rw *c
 	}
 	body := rw.GetBody()
 	if rw.GetBodyTruncated() {
-		logger.Log(ctx, l.conf.ResponseDumpLogLevel, "HTTP response",
+		logger.DebugContext(ctx, "HTTP response",
 			slog.String("skipped", fmt.Sprintf("body exceeds max debug size of %d", l.conf.BodyMaxRead)),
 			slog.Int64("response_size", rw.GetResponseSize()),
 		)
 		return
 	}
-	logger.Log(ctx, l.conf.ResponseDumpLogLevel, "HTTP response",
+	logger.DebugContext(ctx, "HTTP response",
 		slog.String("response_body", string(body)),
 		slog.Int64("response_size", rw.GetResponseSize()),
 	)

@@ -36,8 +36,8 @@ type Logger struct {
 
 type Config struct {
 	BodyMaxRead          int64      // if < 0, default DefaultBodyMaxRead is used
-	RequestDumpLogLevel  slog.Level // warning: log level 0 is Info, see slog.LevelInfo
-	ResponseDumpLogLevel slog.Level // warning: log level 0 is Info, see slog.LevelInfo
+	RequestDumpLogLevel  slog.Level // gate for request body dumping (0 is slog.LevelInfo); dump records are emitted at slog.LevelDebug
+	ResponseDumpLogLevel slog.Level // gate for response body dumping (0 is slog.LevelInfo); dump records are emitted at slog.LevelDebug
 	SanitizeHeaders      []string   // if nil, default DefaultSanitizeHeaders is used. If empty, no headers are sanitized. Header names are canonicalized.
 
 	// SingleLine logs a single "HTTP request handled" line per request instead of
@@ -59,8 +59,8 @@ type Config struct {
 }
 
 // DefaultConfig returns the default configuration used by New when conf is nil.
-// It can be modified and passed to New, which is the safest way to customize a
-// single option without accidentally leaving dump levels at Info.
+// It can be modified and passed to New. The dump levels are gates only: body
+// records are always emitted at slog.LevelDebug, as in v3.0.0.
 func DefaultConfig() Config {
 	conf := Config{
 		BodyMaxRead:          DefaultBodyMaxRead,

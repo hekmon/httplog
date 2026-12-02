@@ -94,18 +94,20 @@ httplogger := httplog.New(logger, &conf)
 ```
 
 With a hand-written non-nil `Config`, zero-valued dump levels keep their `slog`
-meaning (`0` is `slog.LevelInfo`). `BodyMaxRead` 0 disables body handling
+meaning (`0` is `slog.LevelInfo`). These levels only gate whether body dumping is
+attempted; the body log records themselves are always emitted at `Debug`, as in
+v3.0.0, so an `Info` logger drops them. `BodyMaxRead` 0 disables body handling
 entirely: request bodies are not read, response bodies are not captured, and no
 body log lines are emitted.
 
-**Warning:** setting `BodyMaxRead > 0` without setting
-`RequestDumpLogLevel`/`ResponseDumpLogLevel` emits request and response bodies
-at `Info` level. Use `DefaultConfig()` or set the dump levels explicitly.
+Only `Authorization` is redacted by default. Cookies, `Proxy-Authorization` and
+URI query parameters are logged as-is; add header names to `SanitizeHeaders` or
+redact query strings in your handler if they can contain secrets.
 
 | Field | Description |
 | --- | --- |
 | `BodyMaxRead` | Maximum number of bytes captured from a request or response body. Negative values use the default; 0 disables body handling entirely. |
-| `RequestDumpLogLevel` / `ResponseDumpLogLevel` | Level used to emit body dumps. Zero means `slog.LevelInfo`; use `DefaultConfig()` or set `Debug` explicitly. |
+| `RequestDumpLogLevel` / `ResponseDumpLogLevel` | Gate for body dumping. Zero means `slog.LevelInfo`; dump records are emitted at `slog.LevelDebug`. |
 | `SanitizeHeaders` | Header names to redact (defaults to `Authorization`). Names are canonicalized, so matching is case-insensitive. |
 | `SingleLine` | Emit one `HTTP request handled` line instead of both the received and handled lines. |
 | `StatusLevel` | Optional function choosing the handled line's level from the status code (for example, 5xx at `slog.LevelWarn`). It can receive 0 for an aborted request with no response, or a hijacked request that is not recognized as an upgrade. |

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -932,4 +933,152 @@ func TestHijackThroughUnwrapOnlyWriter(t *testing.T) {
 	entry := capture.waitFor(t, "HTTP request handled", time.Second)
 	requireInt(t, entry, "response_code", http.StatusSwitchingProtocols)
 	requireBool(t, entry, "hijacked", true)
+}
+
+func newErrorLogServer(t *testing.T, handler http.Handler) (*httptest.Server, *logCapture) {
+	t.Helper()
+	errorLogs := &logCapture{}
+	server := httptest.NewUnstartedServer(handler)
+	server.Config.ErrorLog = log.New(errorLogs, "", 0)
+	server.Start()
+	t.Cleanup(server.Close)
+	return server, errorLogs
+}
+
+func TestHandWrittenConfigKeepsBodyDumpsAtDebug(t *testing.T) {
+	capture := &logCapture{}
+	// This is a v3.0.0-style config: BodyMaxRead set, dump levels left at zero
+	// (Info). The gates are enabled, but the dump records must stay at Debug.
+	logger := newTestLogger(capture, slog.LevelInfo, &httplog.Config{BodyMaxRead: 4096})
+
+	handler := logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		io.WriteString(w, "secret-response")
+	})
+	handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", strings.NewReader("secret-request")))
+
+	text := capture.text()
+	if strings.Contains(text, "secret-request") || strings.Contains(text, "secret-response") {
+		t.Fatalf("body content leaked into Info logs: %s", text)
+	}
+	for _, msg := range []string{"HTTP request body", "HTTP response"} {
+		if strings.Contains(text, msg) {
+			t.Fatalf("body dump %q was emitted at Info: %s", msg, text)
+		}
+	}
+}
+
+func TestFlushBeforeWriteDoesNotLogSuperfluous(t *testing.T) {
+	capture := &logCapture{}
+	logger := newTestLogger(capture, slog.LevelInfo, quietConfig())
+
+	handler := logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			t.Errorf("Flush: %v", err)
+			return
+		}
+		io.WriteString(w, "data: x\n\n")
+	})
+	server, errorLogs := newErrorLogServer(t, handler)
+
+	resp, err := server.Client().Get(server.URL)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if strings.Contains(errorLogs.text(), "superfluous") {
+		t.Fatalf("server logged a superfluous WriteHeader: %s", errorLogs.text())
+	}
+	entry := capture.waitFor(t, "HTTP request handled", time.Second)
+	requireInt(t, entry, "response_code", http.StatusOK)
+}
+
+func TestFlushThenWriteHeaderLogsSentStatus(t *testing.T) {
+	capture := &logCapture{}
+	logger := newTestLogger(capture, slog.LevelInfo, quietConfig())
+
+	handler := logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		http.NewResponseController(w).Flush()
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	server, _ := newErrorLogServer(t, handler)
+
+	resp, err := server.Client().Get(server.URL)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("client status = %d, want 200", resp.StatusCode)
+	}
+	entry := capture.waitFor(t, "HTTP request handled", time.Second)
+	requireInt(t, entry, "response_code", http.StatusOK)
+}
+
+func TestFlushAfterInformationalLogsSentStatus(t *testing.T) {
+	capture := &logCapture{}
+	logger := newTestLogger(capture, slog.LevelInfo, quietConfig())
+
+	handler := logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusEarlyHints)
+		http.NewResponseController(w).Flush()
+		w.WriteHeader(http.StatusCreated)
+	})
+	server, _ := newErrorLogServer(t, handler)
+
+	resp, err := server.Client().Get(server.URL)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("client status = %d, want 200", resp.StatusCode)
+	}
+	entry := capture.waitFor(t, "HTTP request handled", time.Second)
+	requireInt(t, entry, "response_code", http.StatusOK)
+}
+
+func TestWriteAfterHijackDoesNotRecordFakeStatus(t *testing.T) {
+	capture := &logCapture{}
+	logger := newTestLogger(capture, slog.LevelInfo, quietConfig())
+
+	handler := logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("Hijack: %v", err)
+			return
+		}
+		defer conn.Close()
+		io.WriteString(brw, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+		brw.Flush()
+		// Stray calls after a hijack must not manufacture a status.
+		w.WriteHeader(http.StatusTeapot)
+		if _, err := w.Write([]byte("x")); !errors.Is(err, http.ErrHijacked) {
+			t.Errorf("Write after Hijack = %v, want http.ErrHijacked", err)
+		}
+	})
+	server, errorLogs := newErrorLogServer(t, handler)
+
+	resp, err := server.Client().Get(server.URL)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
+	}
+	if strings.Contains(errorLogs.text(), "hijacked connection") || strings.Contains(errorLogs.text(), "superfluous") {
+		t.Fatalf("stray post-hijack writes reached net/http: %s", errorLogs.text())
+	}
+	entry := capture.waitFor(t, "HTTP request handled", time.Second)
+	requireBool(t, entry, "hijacked", true)
+	if code, ok := entry["response_code"]; ok {
+		t.Fatalf("hijacked request with no known status logged response_code=%v", code)
+	}
 }

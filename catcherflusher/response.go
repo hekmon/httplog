@@ -12,6 +12,9 @@ import (
 // StreamingContentTypes is a list of content types that are considered
 // to be streaming. If the content type of a ResponseWriter is in this list,
 // WriteHeader and any subsequent Write calls will be flushed directly to the client.
+//
+// Configure this before serving requests; it is a global and is not safe to
+// mutate while requests are in flight.
 var StreamingContentTypes = []string{
 	"text/event-stream",
 	"application/x-ndjson",
@@ -149,6 +152,9 @@ func (rw *ResponseWriter) Header() http.Header {
 // by all HTTP/2 clients. Handlers should read before writing if
 // possible to maximize compatibility.
 func (rw *ResponseWriter) Write(data []byte) (int, error) {
+	if rw.hijacked {
+		return 0, http.ErrHijacked
+	}
 	if rw.code == 0 {
 		// wrapped write will do it itself on the wrapped response if we don't
 		// but we won't know about it: let's do it ourself.
@@ -158,7 +164,7 @@ func (rw *ResponseWriter) Write(data []byte) (int, error) {
 	n, err := rw.wrapped.Write(data)
 	rw.size += int64(n)
 	if rw.autoFlush {
-		_ = rw.FlushError()
+		_ = rw.flushError()
 	}
 	return n, err
 }
@@ -168,6 +174,9 @@ func (rw *ResponseWriter) Write(data []byte) (int, error) {
 // for *os.File sources). Otherwise it goes through Write so that capture,
 // response size accounting and streaming flushes stay consistent.
 func (rw *ResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+	if rw.hijacked {
+		return 0, http.ErrHijacked
+	}
 	if rw.code == 0 {
 		rw.WriteHeader(http.StatusOK)
 	}
@@ -227,9 +236,19 @@ func (rw *ResponseWriter) captureBody(data []byte) {
 // content type is one of StreamingContentTypes header and
 // any subsequent Write will be flushed to the client and not buffered.
 func (rw *ResponseWriter) WriteHeader(statusCode int) {
+	rw.writeHeader(statusCode, true)
+}
+
+func (rw *ResponseWriter) writeHeader(statusCode int, autoFlush bool) {
+	if rw.hijacked {
+		return
+	}
 	if rw.code != 0 {
-		// The response is already finalized. Only the first status code counts,
-		// so ignore later calls (including after a hijack).
+		// Keep the first final status for logging. Forward later non-informational
+		// calls so net/http can still report a superfluous WriteHeader.
+		if statusCode < 100 || statusCode > 199 {
+			rw.wrapped.WriteHeader(statusCode)
+		}
 		return
 	}
 	// Forward and save the status code
@@ -245,15 +264,15 @@ func (rw *ResponseWriter) WriteHeader(statusCode int) {
 	// flushing is attempted through http.ResponseController, so writers that
 	// only expose Unwrap are supported as well.
 	rw.autoFlush = rw.isStreamingContentType()
-	if rw.autoFlush {
-		_ = rw.FlushError()
+	if autoFlush && rw.autoFlush {
+		_ = rw.flushError()
 	}
 }
 
 func (rw *ResponseWriter) isStreamingContentType() bool {
-	responseContentType := rw.Header().Get("Content-Type")
+	responseContentType := strings.ToLower(rw.Header().Get("Content-Type"))
 	for _, ct := range StreamingContentTypes {
-		if strings.HasPrefix(responseContentType, ct) {
+		if strings.HasPrefix(responseContentType, strings.ToLower(ct)) {
 			return true
 		}
 	}
@@ -278,6 +297,19 @@ func (rw *ResponseWriter) Flush() {
 // http.ResponseController, returning an error wrapping http.ErrNotSupported when
 // no writer in the chain supports flushing.
 func (rw *ResponseWriter) FlushError() error {
+	if rw.hijacked {
+		return http.ErrHijacked
+	}
+	if rw.code == 0 {
+		// Flushing before any header commits an implicit 200 in net/http. Record
+		// it so the log matches what was sent and so later WriteHeader calls do
+		// not look like the effective status.
+		rw.writeHeader(http.StatusOK, false)
+	}
+	return rw.flushError()
+}
+
+func (rw *ResponseWriter) flushError() error {
 	return http.NewResponseController(rw.wrapped).Flush()
 }
 

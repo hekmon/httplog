@@ -121,7 +121,72 @@ func TestFlushNotSupported(t *testing.T) {
 	}
 }
 
-func TestSecondWriteHeaderIsIgnored(t *testing.T) {
+func TestFlushBeforeWriteHeaderCommitsOK(t *testing.T) {
+	wrapped := &fakeWriter{}
+	rw := catcherflusher.NewResponseWriter(wrapped, false)
+	if err := rw.FlushError(); err != nil {
+		t.Fatalf("FlushError: %v", err)
+	}
+	if code := rw.GetResponseCode(); code != http.StatusOK {
+		t.Fatalf("recorded code = %d, want 200", code)
+	}
+	if wrapped.code != http.StatusOK {
+		t.Fatalf("underlying code = %d, want 200", wrapped.code)
+	}
+	if wrapped.flushes != 1 {
+		t.Fatalf("underlying Flush calls = %d, want 1", wrapped.flushes)
+	}
+}
+
+func TestFlushThenWriteHeaderKeepsImplicitOK(t *testing.T) {
+	wrapped := &fakeWriter{}
+	rw := catcherflusher.NewResponseWriter(wrapped, false)
+	rw.Flush()
+	rw.WriteHeader(http.StatusInternalServerError)
+	if code := rw.GetResponseCode(); code != http.StatusOK {
+		t.Fatalf("recorded code = %d, want 200", code)
+	}
+	if wrapped.code != http.StatusInternalServerError {
+		t.Fatalf("underlying code = %d, want the later call to be forwarded", wrapped.code)
+	}
+}
+
+func TestWriteAfterHijack(t *testing.T) {
+	wrapped := &fakeWriter{}
+	rw := catcherflusher.NewResponseWriter(wrapped, false)
+	if _, _, err := rw.Hijack(); err != nil {
+		t.Fatalf("Hijack: %v", err)
+	}
+
+	rw.WriteHeader(http.StatusOK)
+	if code := rw.GetResponseCode(); code != 0 {
+		t.Fatalf("WriteHeader after hijack recorded code %d", code)
+	}
+	if n, err := rw.Write([]byte("data")); n != 0 || !errors.Is(err, http.ErrHijacked) {
+		t.Fatalf("Write after hijack = (%d, %v), want (0, http.ErrHijacked)", n, err)
+	}
+	if n, err := rw.ReadFrom(strings.NewReader("data")); n != 0 || !errors.Is(err, http.ErrHijacked) {
+		t.Fatalf("ReadFrom after hijack = (%d, %v), want (0, http.ErrHijacked)", n, err)
+	}
+	if err := rw.FlushError(); !errors.Is(err, http.ErrHijacked) {
+		t.Fatalf("FlushError after hijack = %v, want http.ErrHijacked", err)
+	}
+	if wrapped.code != 0 {
+		t.Fatalf("underlying code = %d, want no write after hijack", wrapped.code)
+	}
+}
+
+func TestStreamingContentTypeIsCaseInsensitive(t *testing.T) {
+	wrapped := &fakeWriter{}
+	rw := catcherflusher.NewResponseWriter(wrapped, false)
+	rw.Header().Set("Content-Type", "Text/Event-Stream; charset=utf-8")
+	rw.WriteHeader(http.StatusOK)
+	if wrapped.flushes == 0 {
+		t.Fatal("streaming content type was not detected case-insensitively")
+	}
+}
+
+func TestSecondWriteHeaderKeepsFirstCode(t *testing.T) {
 	wrapped := &fakeWriter{}
 	rw := catcherflusher.NewResponseWriter(wrapped, false)
 	rw.WriteHeader(http.StatusNotFound)
@@ -129,8 +194,8 @@ func TestSecondWriteHeaderIsIgnored(t *testing.T) {
 	if code := rw.GetResponseCode(); code != http.StatusNotFound {
 		t.Fatalf("logged code = %d, want 404", code)
 	}
-	if wrapped.code != http.StatusNotFound {
-		t.Fatalf("underlying code = %d, want the second call to be ignored", wrapped.code)
+	if wrapped.code != http.StatusInternalServerError {
+		t.Fatalf("underlying code = %d, want the second call to be forwarded", wrapped.code)
 	}
 }
 

@@ -13,7 +13,18 @@
   outside `StreamingContentTypes` and after a 1xx `WriteHeader`.
   `StreamingContentTypes` now only controls the automatic flush performed after
   each `Write`. `FlushError` reports `http.ErrNotSupported` when no writer in the
-  chain supports flushing.
+  chain supports flushing. Flushing before any `WriteHeader`/`Write` records the
+  implicit `200` that net/http sends, so the logged status matches the wire and
+  the standard SSE `Content-Type` → `Flush` → `Write` pattern no longer produces
+  a superfluous `WriteHeader` warning.
+- Writes and `WriteHeader` calls after a successful `Hijack` are ignored:
+  `Write`/`ReadFrom` return `http.ErrHijacked` and no fabricated `200` is
+  recorded for the end line.
+- Body dump records are emitted at `slog.LevelDebug` again, as in v3.0.0.
+  `RequestDumpLogLevel`/`ResponseDumpLogLevel` only gate whether dumping is
+  attempted, so a v3.0.0-style hand-written config cannot move bodies into
+  Info-level logs.
+- Streaming content-type matching is now case-insensitive.
 - The `HTTP request handled` line is emitted from a deferred function. A handler
   panic (for example `httputil.ReverseProxy` aborting with
   `http.ErrAbortHandler`) or `runtime.Goexit()` still produces an end line,
@@ -33,6 +44,10 @@
 - `New` no longer mutates the caller's `Config`; it copies it and clones the
   sanitized header list. `New(nil, ...)` falls back to `slog.Default()` instead
   of returning a nil logger.
+- The deferred end line is registered before `ExtraAttrs` runs, so a panic in a
+  user callback still produces an `aborted=true` line. A panicking
+  `StatusLevel` callback falls back to `Info` instead of replacing an existing
+  handler panic.
 - `GetReqIDSLogAttr` no longer panics when the context has no request ID; it
   returns an empty `slog.Attr`.
 - `ReadFrom` delegates to the underlying `io.ReaderFrom` when body capture and
@@ -55,13 +70,13 @@
 
 ### Behavior changes
 
-- A non-nil zero-value `Config` keeps the v3.0.0 dump-level semantics: 0 means
-  Info. Body dumps are emitted at the configured level, so a config that sets
-  `BodyMaxRead > 0` but leaves the levels at 0 logs bodies at Info. Use
-  `DefaultConfig()` or set the dump levels explicitly to avoid this.
-- `BodyMaxRead` 0 now disables body handling entirely: the request body is not
-  read, the response body is not captured, and no body log lines are emitted.
-  This keeps `&Config{SingleLine: true}` to one line with no body content.
+- A non-nil zero-value `Config` keeps the v3.0.0 dump-level semantics: the
+  levels are gates and 0 means Info. Body records are always emitted at Debug,
+  so with an Info logger they are dropped; use `DefaultConfig()` if you want
+  Debug gates. `BodyMaxRead` 0 disables body handling entirely: the request body
+  is not read, the response body is not captured, and no body log lines are
+  emitted. This keeps `&Config{SingleLine: true}` to one line with no body
+  content.
 - `New` no longer modifies the caller's struct or aliases the default
   `SanitizeHeaders` slice.
 - Request body dump failures no longer change the HTTP response; the handler now
@@ -74,6 +89,7 @@
 - Added tests using `net/http/httptest`, including WebSocket upgrades through
   `httputil.ReverseProxy`, streaming over HTTP/1.1 and HTTP/2, explicit flush
   forwarding through Unwrap-only writers, `http.ResponseController`
-  flush/hijack, body read errors, 1xx handling, double `WriteHeader`, hijack
-  status reporting, bounded body capture, abort panics/`runtime.Goexit` and
-  header mutation after request logging.
+  flush/hijack, flush-before-write and 1xx status tracking, body read errors,
+  double `WriteHeader`, hijack status reporting, post-hijack writes, bounded
+  body capture, abort panics/`runtime.Goexit`, body-dump levels and header
+  mutation after request logging.
