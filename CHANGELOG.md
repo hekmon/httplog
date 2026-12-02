@@ -74,7 +74,10 @@
   `*Logger`.
 - Body dumping now also requires `slog.LevelDebug` to be enabled, in addition
   to the configured gate level. Previously, with an Info logger and the gate at
-  Info, bodies were read and captured but the Debug record was dropped.
+  Info, bodies were read and captured but the Debug record was dropped. Because
+  enabling Debug normally enables every higher level too, only a gate below
+  Debug can block a dump; a gate at Debug or above never turns dumping off. Use
+  `BodyMaxRead: 0` to disable body handling.
 - `response_size` counts bytes accepted by `Write`, not necessarily bytes on the
   wire. net/http discards HEAD response bodies, so a HEAD request can still
   report a body/size.
@@ -88,7 +91,10 @@
 - Only `Authorization` is redacted by default. `Cookie`, `Proxy-Authorization`
   and URI query parameters are logged as-is unless added to `SanitizeHeaders` or
   redacted by the application.
-- A hijacked request that is not recognized as an upgrade logs no
-  `response_code`; `StatusLevel` receives 0 for it.
+- A hijacked or aborted request with no known final status omits
+  `response_code`/`response_status`; `StatusLevel` receives 0 for it.
+- Later `WriteHeader` calls are forwarded so net/http can report them. The
+  resulting superfluous-`WriteHeader` warning may name
+  `catcherflusher.ResponseWriter` rather than the handler's frame.
 - `NewResponseWriter` keeps its two-argument signature. Use
   `NewResponseWriterWithLimit` for the body cap.

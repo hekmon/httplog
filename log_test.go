@@ -436,6 +436,9 @@ func TestGoexitIsLoggedAsAborted(t *testing.T) {
 
 	entry := capture.waitFor(t, "HTTP request handled", time.Second)
 	requireBool(t, entry, "aborted", true)
+	if code, ok := entry["response_code"]; ok {
+		t.Fatalf("aborted request with no response logged response_code=%v", code)
+	}
 }
 
 func TestHandlerCannotLeakHeadersAddedAfterRequestLog(t *testing.T) {
@@ -1111,30 +1114,41 @@ func TestWriteAfterHijackDoesNotRecordFakeStatus(t *testing.T) {
 }
 
 func TestExtraAttrsPanicStillLogsTraceableEndLine(t *testing.T) {
-	capture := &logCapture{}
-	conf := quietConfig()
-	conf.SingleLine = true
-	conf.ExtraAttrs = func(*http.Request) []slog.Attr {
-		panic("extra attrs failed")
-	}
-	logger := newTestLogger(capture, slog.LevelInfo, conf)
+	for _, singleLine := range []bool{false, true} {
+		name := "two lines"
+		if singleLine {
+			name = "single line"
+		}
+		t.Run(name, func(t *testing.T) {
+			capture := &logCapture{}
+			conf := quietConfig()
+			conf.SingleLine = singleLine
+			conf.ExtraAttrs = func(*http.Request) []slog.Attr {
+				panic("extra attrs failed")
+			}
+			logger := newTestLogger(capture, slog.LevelInfo, conf)
 
-	handler := logger.LogFunc(func(http.ResponseWriter, *http.Request) {})
-	var recovered any
-	func() {
-		defer func() {
-			recovered = recover()
-		}()
-		handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/extra-attrs-panic", nil))
-	}()
+			handler := logger.LogFunc(func(http.ResponseWriter, *http.Request) {})
+			var recovered any
+			func() {
+				defer func() {
+					recovered = recover()
+				}()
+				handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/extra-attrs-panic", nil))
+			}()
 
-	if recovered == nil {
-		t.Fatal("ExtraAttrs panic did not propagate")
-	}
-	entry := capture.waitFor(t, "HTTP request handled", time.Second)
-	requireBool(t, entry, "aborted", true)
-	if entry["method"] != http.MethodGet || entry["URI"] != "/extra-attrs-panic" {
-		t.Fatalf("end line is missing request attributes: %v", entry)
+			if recovered == nil {
+				t.Fatal("ExtraAttrs panic did not propagate")
+			}
+			if entries := capture.find("HTTP request received"); len(entries) != 0 {
+				t.Fatalf("received line was emitted despite ExtraAttrs panic: %v", entries)
+			}
+			entry := capture.waitFor(t, "HTTP request handled", time.Second)
+			requireBool(t, entry, "aborted", true)
+			if entry["method"] != http.MethodGet || entry["URI"] != "/extra-attrs-panic" {
+				t.Fatalf("end line is missing request attributes: %v", entry)
+			}
+		})
 	}
 }
 

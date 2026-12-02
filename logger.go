@@ -34,10 +34,12 @@ type Logger struct {
 	conf     Config
 }
 
+// Config configures a Logger. Use New(logger, nil) or DefaultConfig to start
+// from the defaults.
 type Config struct {
 	BodyMaxRead          int64      // if < 0, default DefaultBodyMaxRead is used; 0 disables body handling entirely
-	RequestDumpLogLevel  slog.Level // gate for request body dumping (0 is slog.LevelInfo); dumping also requires Debug to be enabled
-	ResponseDumpLogLevel slog.Level // gate for response body dumping (0 is slog.LevelInfo); dumping also requires Debug to be enabled
+	RequestDumpLogLevel  slog.Level // gate for request body dumping; because Debug must also be enabled, only values below slog.LevelDebug can block a dump. Use BodyMaxRead 0 to disable dumping.
+	ResponseDumpLogLevel slog.Level // gate for response body dumping; because Debug must also be enabled, only values below slog.LevelDebug can block a dump. Use BodyMaxRead 0 to disable dumping.
 	SanitizeHeaders      []string   // if nil, default DefaultSanitizeHeaders is used. If empty, no headers are sanitized. Header names are canonicalized.
 
 	// SingleLine logs a single "HTTP request handled" line per request instead of
@@ -60,7 +62,8 @@ type Config struct {
 
 // DefaultConfig returns the default configuration used by New when conf is nil.
 // It can be modified and passed to New. The dump levels are gates only: a dump
-// happens only when both the gate level and slog.LevelDebug are enabled.
+// happens only when both the gate level and slog.LevelDebug are enabled. Only
+// gates below Debug can block a dump; set BodyMaxRead to 0 to disable dumping.
 func DefaultConfig() Config {
 	conf := Config{
 		BodyMaxRead:          DefaultBodyMaxRead,
@@ -103,7 +106,7 @@ func New(logger *slog.Logger, conf *Config) *Logger {
 }
 
 // TotalRequests returns the number of requests that went through the logger.
-// Inflight requests are also taking into account.
+// Inflight requests are also taken into account.
 func (l *Logger) TotalRequests() uint64 {
 	return l.requests.Load()
 }

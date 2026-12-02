@@ -25,13 +25,13 @@ const (
 	ReqIDKeyName string = "request_id"
 )
 
-// Log is a HTTP middleware that logs HTTP requests and responses. Use it to decorates your actual http handlers.
+// Log is a HTTP middleware that logs HTTP requests and responses. Use it to decorate your actual http handlers.
 // Request and response bodies are dumped only when Debug is enabled and the configured dump gate level is enabled.
 func (l *Logger) Log(next http.Handler) http.Handler {
 	return l.LogFunc(next.ServeHTTP)
 }
 
-// LogFunc is a HTTP middleware that logs HTTP requests and responses. Use it to decorates your actual http func handlers.
+// LogFunc is a HTTP middleware that logs HTTP requests and responses. Use it to decorate your actual http func handlers.
 // Request and response bodies are dumped only when Debug is enabled and the configured dump gate level is enabled.
 func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -44,9 +44,9 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 		// Attributes describing the request, reused by the single line mode.
 		// Snapshot them before ExtraAttrs runs so a panic in that callback still
 		// produces a traceable end line. Only clone headers when a line will use
-		// them.
+		// them, or when ExtraAttrs could panic.
 		var requestAttrs []slog.Attr
-		if l.conf.SingleLine || logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
+		if l.conf.SingleLine || l.conf.ExtraAttrs != nil || logger.Handler().Enabled(r.Context(), slog.LevelInfo) {
 			requestAttrs = l.requestAttrs(r)
 		}
 		// Prepare the response catcher and register the deferred end line before
@@ -55,10 +55,11 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 		captureResponseBody := l.dumpEnabled(r.Context(), logger.Handler(), l.conf.ResponseDumpLogLevel)
 		flusherCatcher := catcherflusher.NewResponseWriterWithLimit(w, captureResponseBody, l.conf.BodyMaxRead)
 		completed := false
+		requestLogged := false
 		defer func() {
 			// A panic or runtime.Goexit leaves completed false; the end line is
 			// still emitted and marked aborted. Panics propagate unchanged.
-			l.logHandled(r.Context(), logger, start, flusherCatcher, r, !completed, requestAttrs)
+			l.logHandled(r.Context(), logger, start, flusherCatcher, r, !completed, requestLogged, requestAttrs)
 			l.logResponseBody(r.Context(), logger, flusherCatcher)
 		}()
 		// Add user supplied per-request attributes to every log line.
@@ -68,6 +69,7 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 		// Log the request
 		if !l.conf.SingleLine && len(requestAttrs) > 0 {
 			logger.InfoContext(r.Context(), "HTTP request received", attrsToArgs(requestAttrs)...)
+			requestLogged = true
 		}
 		// If dump is enabled, try to log body up to a certain size. BodyMaxRead
 		// 0 disables body handling entirely, and dumps require Debug to be
@@ -133,11 +135,11 @@ func (l *Logger) requestAttrs(r *http.Request) []slog.Attr {
 	}
 }
 
-func (l *Logger) logHandled(ctx context.Context, logger *slog.Logger, start time.Time, rw *catcherflusher.ResponseWriter, r *http.Request, aborted bool, requestAttrs []slog.Attr) {
+func (l *Logger) logHandled(ctx context.Context, logger *slog.Logger, start time.Time, rw *catcherflusher.ResponseWriter, r *http.Request, aborted, requestLogged bool, requestAttrs []slog.Attr) {
 	code := rw.GetResponseCode()
 	hijacked := rw.IsHijacked()
 	attrs := make([]slog.Attr, 0, len(requestAttrs)+8)
-	if l.conf.SingleLine {
+	if l.conf.SingleLine || (aborted && !requestLogged) {
 		attrs = append(attrs, requestAttrs...)
 	}
 	if hijacked {
@@ -161,10 +163,12 @@ func (l *Logger) logHandled(ctx context.Context, logger *slog.Logger, start time
 			// net/http sends a 200 when the handler finishes without writing.
 			code = http.StatusOK
 		}
-		attrs = append(attrs,
-			slog.Int("response_code", code),
-			slog.String("response_status", http.StatusText(code)),
-		)
+		if code != 0 {
+			attrs = append(attrs,
+				slog.Int("response_code", code),
+				slog.String("response_status", http.StatusText(code)),
+			)
+		}
 	}
 	if aborted {
 		attrs = append(attrs, slog.Bool("aborted", true))

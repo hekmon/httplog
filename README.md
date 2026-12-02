@@ -10,15 +10,15 @@ The middleware will:
 - Pre
   - Generate a unique request ID used by all log calls within the middleware
   - Logs basic info about the incoming request (host, method, URI, client IP & headers).
-  - If the configured dump level is enabled (`Debug` by default) it will also dump and log the body up to a certain size while still making the body available through the original request. Bodies with an unknown `Content-Length` (chunked or many HTTP/2 requests) are not dumped. Reading the body for dumping can trigger an automatic `100 Continue` for `Expect: 100-continue` requests; set `BodyMaxRead` to 0 to disable request-body reading entirely.
+  - If body dumping is enabled (`Debug` must be enabled, and the configured gate must pass) it will also dump and log the body up to a certain size while still making the body available through the original request. Bodies with an unknown `Content-Length` (chunked or many HTTP/2 requests) are not dumped. Reading the body for dumping can trigger an automatic `100 Continue` for `Expect: 100-continue` requests; set `BodyMaxRead` to 0 to disable request-body reading entirely. Because small bodies are read in full before the handler runs, a client that sends part of the body and waits for a response first can stall until a timeout.
   - Prepare a response catcher (available as a separate package if you want to use only this part)
-    - This custom catcher also automatically flushes data after each write if the content type is a streaming type, see the [catcherflusher](https://pkg.go.dev/github.com/hekmon/httplog/v3/catcherflusher) sub package for more informations.
+    - This custom catcher also automatically flushes data after each write if the content type is a streaming type, see the [catcherflusher](https://pkg.go.dev/github.com/hekmon/httplog/v3/catcherflusher) sub package for more information.
     - It forwards explicit `Flush` calls, exposes `Hijack`, `FlushError` and `Unwrap` (so it works in front of `httputil.ReverseProxy`, including WebSocket upgrades), and records when a connection has been hijacked.
   - Pass the unique request ID within the request context
 - Call the next middleware
 - Post
   - Log the status code (and status) and duration of the request.
-  - If the configured dump level is enabled (`Debug` by default) it will also dump and log the response body up to a certain size.
+  - If body dumping is enabled (`Debug` must be enabled, and the configured gate must pass) it will also dump and log the response body up to a certain size.
   - The end line is emitted even when the handler panics (for example `httputil.ReverseProxy` panicking with `http.ErrAbortHandler`); the panic is then re-propagated and the line is marked with `aborted=true`.
 
 ## Install
@@ -97,9 +97,11 @@ With a hand-written non-nil `Config`, zero-valued dump levels keep their `slog`
 meaning (`0` is `slog.LevelInfo`). A body dump happens only when **both** the
 configured gate level and `Debug` are enabled, and the dump record is emitted at
 `Debug`. If `Debug` is disabled, request bodies are not read and response bodies
-are not captured. `BodyMaxRead` 0 disables body handling entirely: request
-bodies are not read, response bodies are not captured, and no body log lines are
-emitted.
+are not captured. Since enabling `Debug` normally enables every higher level
+too, only a gate below `Debug` can block a dump; a gate set to `Debug` or above
+never turns dumping off. Use `BodyMaxRead` 0 to disable body handling entirely:
+request bodies are not read, response bodies are not captured, and no body log
+lines are emitted.
 
 Only `Authorization` is redacted by default. Cookies, `Proxy-Authorization` and
 URI query parameters are logged as-is; add header names to `SanitizeHeaders` or
@@ -108,7 +110,7 @@ redact query strings in your handler if they can contain secrets.
 | Field | Description |
 | --- | --- |
 | `BodyMaxRead` | Maximum number of bytes captured from a request or response body. Negative values use the default; 0 disables body handling entirely. |
-| `RequestDumpLogLevel` / `ResponseDumpLogLevel` | Gate for body dumping. Zero means `slog.LevelInfo`; a dump requires both this gate and `slog.LevelDebug` to be enabled. |
+| `RequestDumpLogLevel` / `ResponseDumpLogLevel` | Gate for body dumping. A dump requires both this gate and `slog.LevelDebug`; only values below `Debug` can block it. Use `BodyMaxRead` 0 to disable dumping. |
 | `SanitizeHeaders` | Header names to redact (defaults to `Authorization`). Names are canonicalized, so matching is case-insensitive. |
 | `SingleLine` | Emit one `HTTP request handled` line instead of both the received and handled lines. |
 | `StatusLevel` | Optional function choosing the handled line's level from the status code (for example, 5xx at `slog.LevelWarn`). It can receive 0 for an aborted request with no response, or a hijacked request that is not recognized as an upgrade. |
