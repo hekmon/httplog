@@ -26,18 +26,20 @@ const (
 )
 
 // Log is a HTTP middleware that logs HTTP requests and responses. Use it to decorates your actual http handlers.
-// Request body and response body are logged only if the wrapped slogger's level is set to LevelDebug or lower.
+// Request and response bodies are dumped only when Debug is enabled and the configured dump gate level is enabled.
 func (l *Logger) Log(next http.Handler) http.Handler {
 	return l.LogFunc(next.ServeHTTP)
 }
 
 // LogFunc is a HTTP middleware that logs HTTP requests and responses. Use it to decorates your actual http func handlers.
-// Request body and response body are logged only if the wrapped slogger's level is set to LevelDebug or lower.
+// Request and response bodies are dumped only when Debug is enabled and the configured dump gate level is enabled.
 func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		// Generate a unique ID for this request
+		// Generate a unique ID for this request and make it available to all
+		// callbacks, including ExtraAttrs.
 		reqID := l.requests.Add(1)
+		r = r.WithContext(context.WithValue(r.Context(), ReqIDKey, reqID))
 		logger := l.slogger.With(slog.Uint64(ReqIDKeyName, reqID))
 		// Attributes describing the request, reused by the single line mode.
 		// Snapshot them before ExtraAttrs runs so a panic in that callback still
@@ -50,7 +52,7 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 		// Prepare the response catcher and register the deferred end line before
 		// user callbacks, body reading or the wrapped handler, so every request
 		// gets an end line even if ExtraAttrs or the handler panics.
-		captureResponseBody := l.conf.BodyMaxRead > 0 && logger.Handler().Enabled(r.Context(), l.conf.ResponseDumpLogLevel)
+		captureResponseBody := l.dumpEnabled(r.Context(), logger.Handler(), l.conf.ResponseDumpLogLevel)
 		flusherCatcher := catcherflusher.NewResponseWriterWithLimit(w, captureResponseBody, l.conf.BodyMaxRead)
 		completed := false
 		defer func() {
@@ -63,14 +65,14 @@ func (l *Logger) LogFunc(next http.HandlerFunc) http.HandlerFunc {
 		if l.conf.ExtraAttrs != nil {
 			logger = logger.With(attrsToArgs(l.conf.ExtraAttrs(r))...)
 		}
-		r = r.WithContext(context.WithValue(r.Context(), ReqIDKey, reqID))
 		// Log the request
 		if !l.conf.SingleLine && len(requestAttrs) > 0 {
 			logger.InfoContext(r.Context(), "HTTP request received", attrsToArgs(requestAttrs)...)
 		}
 		// If dump is enabled, try to log body up to a certain size. BodyMaxRead
-		// 0 disables body handling entirely.
-		if l.conf.BodyMaxRead > 0 && r.ContentLength > 0 && r.Body != nil && logger.Handler().Enabled(r.Context(), l.conf.RequestDumpLogLevel) {
+		// 0 disables body handling entirely, and dumps require Debug to be
+		// enabled as well as the configured gate level.
+		if r.ContentLength > 0 && r.Body != nil && l.dumpEnabled(r.Context(), logger.Handler(), l.conf.RequestDumpLogLevel) {
 			if r.ContentLength <= l.conf.BodyMaxRead {
 				// Read body
 				var bodyBuffer bytes.Buffer
@@ -194,13 +196,18 @@ func statusLogLevel(fn func(int) slog.Level, code int) (level slog.Level, panick
 	return fn(code), false
 }
 
+func (l *Logger) dumpEnabled(ctx context.Context, handler slog.Handler, gate slog.Level) bool {
+	return l.conf.BodyMaxRead > 0 &&
+		handler.Enabled(ctx, gate) &&
+		handler.Enabled(ctx, slog.LevelDebug)
+}
+
 func (l *Logger) logResponseBody(ctx context.Context, logger *slog.Logger, rw *catcherflusher.ResponseWriter) {
-	if l.conf.BodyMaxRead <= 0 || rw.IsHijacked() {
-		// Body handling is disabled, or the response no longer belongs to the
-		// HTTP server.
+	if rw.IsHijacked() {
+		// The response no longer belongs to the HTTP server.
 		return
 	}
-	if !logger.Handler().Enabled(ctx, l.conf.ResponseDumpLogLevel) {
+	if !l.dumpEnabled(ctx, logger.Handler(), l.conf.ResponseDumpLogLevel) {
 		return
 	}
 	body := rw.GetBody()

@@ -945,18 +945,45 @@ func newErrorLogServer(t *testing.T, handler http.Handler) (*httptest.Server, *l
 	return server, errorLogs
 }
 
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(data []byte) (int, error) {
+	n, err := c.r.Read(data)
+	c.n += int64(n)
+	return n, err
+}
+
 func TestHandWrittenConfigKeepsBodyDumpsAtDebug(t *testing.T) {
 	capture := &logCapture{}
 	// This is a v3.0.0-style config: BodyMaxRead set, dump levels left at zero
-	// (Info). The gates are enabled, but the dump records must stay at Debug.
+	// (Info). Debug is disabled, so nothing should be read, captured or logged.
 	logger := newTestLogger(capture, slog.LevelInfo, &httplog.Config{BodyMaxRead: 4096})
 
+	const requestBody = "secret-request"
+	counter := &countingReader{r: strings.NewReader(requestBody)}
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Body = io.NopCloser(counter)
+	req.ContentLength = int64(len(requestBody))
+
+	var consumedBeforeHandler int64
+	var bodyReceived string
 	handler := logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.Copy(io.Discard, r.Body)
+		consumedBeforeHandler = counter.n
+		body, _ := io.ReadAll(r.Body)
+		bodyReceived = string(body)
 		io.WriteString(w, "secret-response")
 	})
-	handler(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/", strings.NewReader("secret-request")))
+	handler(httptest.NewRecorder(), req)
 
+	if consumedBeforeHandler != 0 {
+		t.Fatalf("middleware consumed %d request bytes before the handler", consumedBeforeHandler)
+	}
+	if bodyReceived != requestBody {
+		t.Fatalf("handler received body %q, want %q", bodyReceived, requestBody)
+	}
 	text := capture.text()
 	if strings.Contains(text, "secret-request") || strings.Contains(text, "secret-response") {
 		t.Fatalf("body content leaked into Info logs: %s", text)
@@ -1136,4 +1163,70 @@ func TestStatusLevelPanicDoesNotHideHandlerPanic(t *testing.T) {
 	entry := capture.waitFor(t, "HTTP request handled", time.Second)
 	requireBool(t, entry, "aborted", true)
 	requireBool(t, entry, "status_level_panic", true)
+}
+
+func TestExtraAttrsSeesRequestID(t *testing.T) {
+	capture := &logCapture{}
+	conf := quietConfig()
+	var sawRequestID bool
+	conf.ExtraAttrs = func(r *http.Request) []slog.Attr {
+		id, ok := r.Context().Value(httplog.ReqIDKey).(uint64)
+		sawRequestID = ok && id > 0
+		return []slog.Attr{slog.Bool("extra_saw_req_id", sawRequestID)}
+	}
+	logger := newTestLogger(capture, slog.LevelInfo, conf)
+
+	logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	})(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+
+	entry := capture.waitFor(t, "HTTP request received", time.Second)
+	if !sawRequestID {
+		t.Fatal("ExtraAttrs did not see the request ID in the context")
+	}
+	if entry["extra_saw_req_id"] != true {
+		t.Fatalf("extra attribute was not logged: %v", entry)
+	}
+}
+
+type trackingReadCloser struct {
+	*strings.Reader
+	closed bool
+}
+
+func (t *trackingReadCloser) Close() error {
+	t.closed = true
+	return nil
+}
+
+func TestRestoredRequestBodyClosesOriginal(t *testing.T) {
+	capture := &logCapture{}
+	conf := &httplog.Config{
+		BodyMaxRead:          1024,
+		RequestDumpLogLevel:  slog.LevelDebug,
+		ResponseDumpLogLevel: slog.LevelDebug,
+	}
+	logger := newTestLogger(capture, slog.LevelDebug, conf)
+
+	tracker := &trackingReadCloser{Reader: strings.NewReader("body")}
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Body = tracker
+	req.ContentLength = 4
+
+	var bodyReceived string
+	handler := logger.LogFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodyReceived = string(body)
+		if err := r.Body.Close(); err != nil {
+			t.Errorf("closing restored body: %v", err)
+		}
+	})
+	handler(httptest.NewRecorder(), req)
+
+	if bodyReceived != "body" {
+		t.Fatalf("handler received %q, want body", bodyReceived)
+	}
+	if !tracker.closed {
+		t.Fatal("restored request body did not close the original body")
+	}
 }

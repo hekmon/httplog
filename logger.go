@@ -35,9 +35,9 @@ type Logger struct {
 }
 
 type Config struct {
-	BodyMaxRead          int64      // if < 0, default DefaultBodyMaxRead is used
-	RequestDumpLogLevel  slog.Level // gate for request body dumping (0 is slog.LevelInfo); dump records are emitted at slog.LevelDebug
-	ResponseDumpLogLevel slog.Level // gate for response body dumping (0 is slog.LevelInfo); dump records are emitted at slog.LevelDebug
+	BodyMaxRead          int64      // if < 0, default DefaultBodyMaxRead is used; 0 disables body handling entirely
+	RequestDumpLogLevel  slog.Level // gate for request body dumping (0 is slog.LevelInfo); dumping also requires Debug to be enabled
+	ResponseDumpLogLevel slog.Level // gate for response body dumping (0 is slog.LevelInfo); dumping also requires Debug to be enabled
 	SanitizeHeaders      []string   // if nil, default DefaultSanitizeHeaders is used. If empty, no headers are sanitized. Header names are canonicalized.
 
 	// SingleLine logs a single "HTTP request handled" line per request instead of
@@ -50,8 +50,8 @@ type Config struct {
 	// or for a hijacked request that was not recognized as an upgrade.
 	StatusLevel func(statusCode int) slog.Level
 	// ExtraAttrs, if set, adds the returned attributes to every log line emitted
-	// by the middleware for the request. It is called before the wrapped handler,
-	// so the request context does not contain the request ID yet.
+	// by the middleware for the request. It is called before the wrapped handler;
+	// the request context contains the request ID.
 	ExtraAttrs func(*http.Request) []slog.Attr
 	// ResponseSize adds a response_size attribute (number of bytes written) to
 	// the "HTTP request handled" line.
@@ -59,8 +59,8 @@ type Config struct {
 }
 
 // DefaultConfig returns the default configuration used by New when conf is nil.
-// It can be modified and passed to New. The dump levels are gates only: body
-// records are always emitted at slog.LevelDebug, as in v3.0.0.
+// It can be modified and passed to New. The dump levels are gates only: a dump
+// happens only when both the gate level and slog.LevelDebug are enabled.
 func DefaultConfig() Config {
 	conf := Config{
 		BodyMaxRead:          DefaultBodyMaxRead,

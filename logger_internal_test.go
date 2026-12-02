@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"testing"
 )
@@ -95,5 +96,36 @@ func TestGetReqIDSLogAttrWithoutRequestID(t *testing.T) {
 				t.Fatalf("attr = %v, want an empty slog.Attr", attr)
 			}
 		})
+	}
+}
+
+func TestIsUpgradeRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		r    *http.Request
+		want bool
+	}{
+		{"nil request", nil, false},
+		{"upgrade header", &http.Request{Header: http.Header{"Upgrade": {"websocket"}}}, true},
+		{"connection header", &http.Request{Header: http.Header{"Connection": {"keep-alive, Upgrade"}}}, true},
+		{"no upgrade", &http.Request{Header: http.Header{"Connection": {"keep-alive"}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isUpgradeRequest(tc.r); got != tc.want {
+				t.Fatalf("isUpgradeRequest = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTotalRequests(t *testing.T) {
+	logger := New(nil, nil)
+	if got := logger.TotalRequests(); got != 0 {
+		t.Fatalf("TotalRequests = %d, want 0", got)
+	}
+	logger.LogFunc(func(http.ResponseWriter, *http.Request) {})(
+		httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	if got := logger.TotalRequests(); got != 1 {
+		t.Fatalf("TotalRequests = %d, want 1", got)
 	}
 }

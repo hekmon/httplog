@@ -1,3 +1,6 @@
+// Package catcherflusher provides a ResponseWriter wrapper that captures the
+// response status, body and size, and forwards optional Flush, Hijack and
+// ReadFrom operations to the underlying writer.
 package catcherflusher
 
 import (
@@ -160,8 +163,10 @@ func (rw *ResponseWriter) Write(data []byte) (int, error) {
 		// but we won't know about it: let's do it ourself.
 		rw.WriteHeader(http.StatusOK)
 	}
-	rw.captureBody(data)
 	n, err := rw.wrapped.Write(data)
+	if n > 0 {
+		rw.captureBody(data[:n])
+	}
 	rw.size += int64(n)
 	if rw.autoFlush {
 		_ = rw.flushError()
@@ -292,6 +297,11 @@ func (rw *ResponseWriter) Flush() {
 // underlying writer supports flushing. It follows the Unwrap chain via
 // http.ResponseController, returning an error wrapping http.ErrNotSupported when
 // no writer in the chain supports flushing.
+//
+// A successful flush with no final status records a provisional 200, matching
+// net/http's own writer. An intermediate writer whose Flush succeeds without
+// actually sending headers can make this provisional status differ from the
+// final wire status.
 func (rw *ResponseWriter) FlushError() error {
 	if rw.hijacked {
 		return http.ErrHijacked

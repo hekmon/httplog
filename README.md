@@ -94,11 +94,12 @@ httplogger := httplog.New(logger, &conf)
 ```
 
 With a hand-written non-nil `Config`, zero-valued dump levels keep their `slog`
-meaning (`0` is `slog.LevelInfo`). These levels only gate whether body dumping is
-attempted; the body log records themselves are always emitted at `Debug`, as in
-v3.0.0, so an `Info` logger drops them. `BodyMaxRead` 0 disables body handling
-entirely: request bodies are not read, response bodies are not captured, and no
-body log lines are emitted.
+meaning (`0` is `slog.LevelInfo`). A body dump happens only when **both** the
+configured gate level and `Debug` are enabled, and the dump record is emitted at
+`Debug`. If `Debug` is disabled, request bodies are not read and response bodies
+are not captured. `BodyMaxRead` 0 disables body handling entirely: request
+bodies are not read, response bodies are not captured, and no body log lines are
+emitted.
 
 Only `Authorization` is redacted by default. Cookies, `Proxy-Authorization` and
 URI query parameters are logged as-is; add header names to `SanitizeHeaders` or
@@ -107,11 +108,11 @@ redact query strings in your handler if they can contain secrets.
 | Field | Description |
 | --- | --- |
 | `BodyMaxRead` | Maximum number of bytes captured from a request or response body. Negative values use the default; 0 disables body handling entirely. |
-| `RequestDumpLogLevel` / `ResponseDumpLogLevel` | Gate for body dumping. Zero means `slog.LevelInfo`; dump records are emitted at `slog.LevelDebug`. |
+| `RequestDumpLogLevel` / `ResponseDumpLogLevel` | Gate for body dumping. Zero means `slog.LevelInfo`; a dump requires both this gate and `slog.LevelDebug` to be enabled. |
 | `SanitizeHeaders` | Header names to redact (defaults to `Authorization`). Names are canonicalized, so matching is case-insensitive. |
 | `SingleLine` | Emit one `HTTP request handled` line instead of both the received and handled lines. |
 | `StatusLevel` | Optional function choosing the handled line's level from the status code (for example, 5xx at `slog.LevelWarn`). It can receive 0 for an aborted request with no response, or a hijacked request that is not recognized as an upgrade. |
-| `ExtraAttrs` | Optional function returning extra `slog.Attr`s to attach to every line for a request. It runs before the wrapped handler, so the request ID is not in the context yet. |
+| `ExtraAttrs` | Optional function returning extra `slog.Attr`s to attach to every line for a request. It runs before the wrapped handler; the request context contains the request ID. |
 | `ResponseSize` | Add a `response_size` attribute (bytes written) to the handled line. |
 
 The middleware is also suitable in front of `httputil.ReverseProxy`, including
@@ -152,3 +153,7 @@ With `Config.ResponseSize`, the handled line also includes `response_size`.
 Hijacked connections add `hijacked=true` (and report the status, e.g. 101 for an
 upgrade). A handler panic that passes through the middleware adds
 `aborted=true`.
+
+`response_size` counts bytes accepted by `Write`, not necessarily bytes that
+reached the wire. In particular, net/http discards the body of a `HEAD`
+response, so a debug body/size may still be reported for it.

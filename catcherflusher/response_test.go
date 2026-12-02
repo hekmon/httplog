@@ -26,6 +26,16 @@ type readerFromWriter struct {
 	readFromCalled bool
 }
 
+type failingWriteWriter struct {
+	fakeWriter
+	n   int
+	err error
+}
+
+func (w *failingWriteWriter) Write(data []byte) (int, error) {
+	return w.n, w.err
+}
+
 func (w *readerFromWriter) ReadFrom(r io.Reader) (int64, error) {
 	w.readFromCalled = true
 	return io.Copy(&w.body, r)
@@ -292,6 +302,49 @@ func TestBodyCaptureIsBoundedButWriteIsNot(t *testing.T) {
 	}
 	if got := wrapped.body.String(); got != "1234567890" {
 		t.Fatalf("underlying writer got %q, want the full body", got)
+	}
+}
+
+func TestBodyCaptureWithoutLimit(t *testing.T) {
+	wrapped := &fakeWriter{}
+	rw := catcherflusher.NewResponseWriter(wrapped, true)
+	if _, err := rw.Write([]byte("1234567890")); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(rw.GetBody()); got != "1234567890" {
+		t.Fatalf("captured body = %q, want the full body", got)
+	}
+	if rw.GetBodyTruncated() {
+		t.Fatal("unlimited capture should not be truncated")
+	}
+}
+
+func TestCaptureOnlyWrittenBytes(t *testing.T) {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		name string
+		n    int
+		err  error
+		want string
+	}{
+		{"nothing written", 0, boom, ""},
+		{"partial write", 3, boom, "abc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wrapped := &failingWriteWriter{n: tc.n, err: tc.err}
+			rw := catcherflusher.NewResponseWriter(wrapped, true)
+
+			n, err := rw.Write([]byte("abcdef"))
+			if n != tc.n || !errors.Is(err, tc.err) {
+				t.Fatalf("Write = (%d, %v), want (%d, %v)", n, err, tc.n, tc.err)
+			}
+			if got := string(rw.GetBody()); got != tc.want {
+				t.Fatalf("captured body = %q, want %q", got, tc.want)
+			}
+			if got := rw.GetResponseSize(); got != int64(tc.n) {
+				t.Fatalf("response size = %d, want %d", got, tc.n)
+			}
+		})
 	}
 }
 
